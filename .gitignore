@@ -1,0 +1,18 @@
+# Notas de trabajo, no forman parte del programa
+plan.md
+estructura.md
+
+# Binarios y objetos
+*.exe
+*.o
+*.obj
+*.pdb
+bin/
+
+# Pesos entrenados
+*.bin
+models/
+
+# Secretos
+.env
+*.env
