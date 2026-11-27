@@ -1,0 +1,41 @@
+CC = gcc
+CFLAGS = -Wall -Wextra
+SRC = src
+
+ifeq ($(OS),Windows_NT)
+EXE = .exe
+else
+EXE =
+endif
+
+MATRIX = test_matrix$(EXE)
+ACTIVATIONS = test_activations$(EXE)
+VOCAB = test_vocab$(EXE)
+MODEL = test_model$(EXE)
+MAIN = shakespeare$(EXE)
+
+.PHONY: test run
+
+test: $(MATRIX) $(ACTIVATIONS) $(VOCAB) $(MODEL)
+	./$(MATRIX)
+	./$(ACTIVATIONS)
+	./$(VOCAB)
+	./$(MODEL)
+
+run: $(MAIN)
+	./$(MAIN)
+
+$(MAIN): $(SRC)/main.c $(SRC)/model.c $(SRC)/model.h $(SRC)/activations.c $(SRC)/activations.h $(SRC)/vocab.c $(SRC)/vocab.h $(SRC)/matrices.c $(SRC)/matrices.h $(SRC)/generate.c $(SRC)/generate.h
+	$(CC) $(CFLAGS) -o $(MAIN) $(SRC)/main.c $(SRC)/model.c $(SRC)/activations.c $(SRC)/vocab.c $(SRC)/matrices.c $(SRC)/generate.c -lm
+
+$(MATRIX): $(SRC)/test_matrix.c $(SRC)/matrices.c $(SRC)/matrices.h
+	$(CC) $(CFLAGS) -o $(MATRIX) $(SRC)/test_matrix.c $(SRC)/matrices.c
+
+$(ACTIVATIONS): $(SRC)/test_activations.c $(SRC)/activations.c $(SRC)/activations.h $(SRC)/matrices.c $(SRC)/matrices.h
+	$(CC) $(CFLAGS) -o $(ACTIVATIONS) $(SRC)/test_activations.c $(SRC)/activations.c $(SRC)/matrices.c -lm
+
+$(VOCAB): $(SRC)/test_vocab.c $(SRC)/vocab.c $(SRC)/vocab.h $(SRC)/matrices.c $(SRC)/matrices.h
+	$(CC) $(CFLAGS) -o $(VOCAB) $(SRC)/test_vocab.c $(SRC)/vocab.c $(SRC)/matrices.c
+
+$(MODEL): $(SRC)/test_model.c $(SRC)/model.c $(SRC)/model.h $(SRC)/activations.c $(SRC)/activations.h $(SRC)/vocab.c $(SRC)/vocab.h $(SRC)/matrices.c $(SRC)/matrices.h
+	$(CC) $(CFLAGS) -o $(MODEL) $(SRC)/test_model.c $(SRC)/model.c $(SRC)/activations.c $(SRC)/vocab.c $(SRC)/matrices.c -lm
