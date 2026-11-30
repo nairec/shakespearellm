@@ -24,6 +24,22 @@ static void matrix_release(matrix *m)
     m->data = NULL;
 }
 
+static void matrix_accumulate(matrix *sum, const matrix *value)
+{
+    size_t n = (size_t)sum->rows * (size_t)sum->cols;
+    for (size_t i = 0; i < n; i++)
+        sum->data[i] += value->data[i];
+}
+
+static void model_zero_batch_gradients(Model *model)
+{
+    matrix_fill(&model->dw1, 0.0f);
+    matrix_fill(&model->db1, 0.0f);
+    matrix_fill(&model->dw2, 0.0f);
+    matrix_fill(&model->db2, 0.0f);
+    matrix_fill(&model->dE, 0.0f);
+}
+
 Model *model_create(int vocab_size, int context_size, int hidden_size)
 {
     if (vocab_size <= 0 || context_size <= 0 || hidden_size <= 0)
@@ -55,10 +71,17 @@ Model *model_create(int vocab_size, int context_size, int hidden_size)
     matrix_own(&model->dE, vocab_size, D);
     matrix_own(&model->w1, input, hidden_size);
     matrix_own(&model->dw1, input, hidden_size);
+    matrix_own(&model->step_dw1, input, hidden_size);
     matrix_own(&model->b1, 1, hidden_size);
+    matrix_own(&model->db1, 1, hidden_size);
+    matrix_own(&model->step_db1, 1, hidden_size);
     matrix_own(&model->w2, hidden_size, vocab_size);
     matrix_own(&model->dw2, hidden_size, vocab_size);
+    matrix_own(&model->step_dw2, hidden_size, vocab_size);
     matrix_own(&model->b2, 1, vocab_size);
+    matrix_own(&model->db2, 1, vocab_size);
+    matrix_own(&model->step_db2, 1, vocab_size);
+    matrix_own(&model->step_dE, vocab_size, D);
 
     matrix_own(&model->x, 1, input);
     matrix_own(&model->dx, 1, input);
@@ -77,6 +100,10 @@ Model *model_create(int vocab_size, int context_size, int hidden_size)
 
     matrix_rand_uniform(&model->E, -0.1f, 0.1f);
     matrix_fill(&model->dE, 0.0f);
+    matrix_fill(&model->dw1, 0.0f);
+    matrix_fill(&model->db1, 0.0f);
+    matrix_fill(&model->dw2, 0.0f);
+    matrix_fill(&model->db2, 0.0f);
     matrix_rand_uniform(&model->w1, -0.1f, 0.1f);
     matrix_rand_uniform(&model->w2, -0.1f, 0.1f);
 
@@ -96,12 +123,19 @@ void model_free(Model *model)
 
     matrix_release(&model->w1);
     matrix_release(&model->dw1);
+    matrix_release(&model->step_dw1);
     matrix_release(&model->E);
     matrix_release(&model->dE);
     matrix_release(&model->b1);
+    matrix_release(&model->db1);
+    matrix_release(&model->step_db1);
     matrix_release(&model->w2);
     matrix_release(&model->dw2);
+    matrix_release(&model->step_dw2);
     matrix_release(&model->b2);
+    matrix_release(&model->db2);
+    matrix_release(&model->step_db2);
+    matrix_release(&model->step_dE);
     matrix_release(&model->x);
     matrix_release(&model->dx);
     matrix_release(&model->z1);
@@ -148,7 +182,7 @@ float model_forward_loss(Model *model, matrix *one_hot_x, int target_id)
     return model_loss(model, target_id);
 }
 
-void model_step(Model *model, float lr, int target_id, int* input_ids)
+void model_compute_step(Model *model, int target_id, int* input_ids)
 {
 
     // ------ Compute gradients ------
@@ -156,7 +190,7 @@ void model_step(Model *model, float lr, int target_id, int* input_ids)
     model->dz2.data[target_id] -= 1.0f;
 
     matrix_transpose(&model->h, &model->h_transposed);
-    matrix_matmul(&model->h_transposed, &model->dz2, &model->dw2);
+    matrix_matmul(&model->h_transposed, &model->dz2, &model->step_dw2);
 
     matrix_transpose(&model->w2, &model->w2_transposed);
     matrix_matmul(&model->dz2, &model->w2_transposed, &model->dh);
@@ -164,93 +198,133 @@ void model_step(Model *model, float lr, int target_id, int* input_ids)
     matrix_mul_elementwise(&model->dh, &model->dz1, &model->dh);
 
     matrix_transpose(&model->x, &model->x_transposed);
-    matrix_matmul(&model->x_transposed, &model->dh, &model->dw1);
+    matrix_matmul(&model->x_transposed, &model->dh, &model->step_dw1);
 
     /* dx = dh * W1^T, then each chunk of D is the gradient of that embedding row. */
     matrix_transpose(&model->w1, &model->w1_transposed);
     matrix_matmul(&model->dh, &model->w1_transposed, &model->dx);
 
-    matrix_fill(&model->dE, 0.0f);
+    matrix_fill(&model->step_dE, 0.0f);
     for (int t = 0; t < model->context; t++)
     {
         int id = input_ids[t];
         for (int k = 0; k < D; k++)
         {
-            model->dE.data[id * D + k] += model->dx.data[t * D + k];
+            model->step_dE.data[id * D + k] += model->dx.data[t * D + k];
         }
     }
 
+    /* dh holds dL/dz1 after the ReLU mask, so it is the b1 gradient. */
+    matrix_copy(&model->step_db1, &model->dh);
+    matrix_copy(&model->step_db2, &model->dz2);
+
+    /* Accumulate this window's gradients; descent happens once per batch. */
+    matrix_accumulate(&model->dw1, &model->step_dw1);
+    matrix_accumulate(&model->db1, &model->step_db1);
+    matrix_accumulate(&model->dw2, &model->step_dw2);
+    matrix_accumulate(&model->db2, &model->step_db2);
+    matrix_accumulate(&model->dE, &model->step_dE);
+}
+
+void model_compute_descent(Model *model, float lr, int batch_size)
+{
+    if (batch_size <= 0)
+    {
+        fprintf(stderr, "model_compute_descent: batch_size must be positive\n");
+        return;
+    }
     // ------ Adjust weights and biases ------
     size_t n = (size_t)model->w1.rows * (size_t)model->w1.cols;
     for (size_t i = 0; i < n; i++)
     {
-        model->w1.data[i] -= lr * model->dw1.data[i];
+         model->w1.data[i] -= lr * (model->dw1.data[i] / batch_size);
     }
 
     n = (size_t)model->b1.rows * (size_t)model->b1.cols;
     for (size_t i = 0; i < n; i++)
     {
-        model->b1.data[i] -= lr * model->dh.data[i];
+        model->b1.data[i] -= lr * (model->db1.data[i] / batch_size);
     }
 
     n = (size_t)model->w2.rows * (size_t)model->w2.cols;
     for (size_t i = 0; i < n; i++)
     {
-        model->w2.data[i] -= lr * model->dw2.data[i];
+        model->w2.data[i] -= lr * (model->dw2.data[i] / batch_size);
     }
 
     n = (size_t)model->b2.rows * (size_t)model->b2.cols;
     for (size_t i = 0; i < n; i++)
     {
-        model->b2.data[i] -= lr * model->dz2.data[i];
+        model->b2.data[i] -= lr * (model->db2.data[i] / batch_size);
     }
 
     n = (size_t)model->E.rows * (size_t)model->E.cols;
     for (size_t i = 0; i < n; i++)
     {
-        model->E.data[i] -= lr * model->dE.data[i];
+        model->E.data[i] -= lr * (model->dE.data[i] / batch_size);
     }
 }
 
-void model_train_steps(Model *model, corpus *corpus, int steps, float learning_rate, int log_every)
+/* Compatibility helper for single-window callers and gradient checks. */
+void model_step(Model *model, float lr, int target_id, int *input_ids)
 {
+    model_zero_batch_gradients(model);
+    model_compute_step(model, target_id, input_ids);
+    if (lr != 0.0f)
+        model_compute_descent(model, lr, 1);
+}
+
+void model_train_steps(Model *model, corpus *corpus, int steps, float learning_rate, int log_every, int batch_size)
+{
+    if (batch_size <= 0)
+    {
+        fprintf(stderr, "model_train_steps: batch_size must be positive\n");
+        return;
+    }
     if (log_every == 0) log_every = 1;
     int input_ids[model->context];
     int target_id;
     float loss = 0.0f;
     float mean = 0.0f;
+    matrix *input_vects = matrix_create(1, model->context * D);
 
     for (int i = 0; i < steps; i++)
     {
-        corpus_sample(corpus, model->context, input_ids, &target_id);
-        matrix* input_vects = matrix_create(1, model->context * D);
-
-        /* Concatenate each context character's embedding row into the input vector. */
-        for (int t = 0; t < model->context; t++)
+        for (int w = 0; w < batch_size; w++)
         {
-            int id = input_ids[t];
-            for (int k = 0; k < D; k++)
+            corpus_sample(corpus, model->context, input_ids, &target_id);
+
+            /* Concatenate each context character's embedding row into the input vector. */
+            for (int t = 0; t < model->context; t++)
             {
-                input_vects->data[t * D + k] = model->E.data[id * D + k];
+                int id = input_ids[t];
+                for (int k = 0; k < D; k++)
+                {
+                    input_vects->data[t * D + k] = model->E.data[id * D + k];
+                }
+            }
+
+            loss = model_forward_loss(model, input_vects, target_id);
+
+            mean += loss;
+            model_compute_step(model, target_id, input_ids);
+
+            if ((i + 1) % log_every == 0)
+            {
+                fprintf(stdout, "step %d: loss %f\n", i, mean / log_every);
+                if (!isfinite(mean))
+                {
+                    fprintf(stderr, "model_train_steps: NaN or infinite loss");
+                    break;
+                }
+                mean = 0.0f;
             }
         }
-
-        loss = model_forward_loss(model, input_vects, target_id);
-        
-        mean += loss;
-        model_step(model, learning_rate, target_id, input_ids);
-        if ((i + 1) % log_every == 0)
-        {
-            fprintf(stdout, "step %d: loss %f\n", i, mean / log_every);
-            if (!isfinite(mean))
-            {
-                fprintf(stderr, "model_train_steps: NaN or infinite loss");
-                break;
-            }
-            mean = 0.0f;
-        }
+        model_compute_descent(model, learning_rate, batch_size);
+        model_zero_batch_gradients(model);
     }
 
+    matrix_free(input_vects);
 }
 
 int model_save(Model *model, corpus *corpus, char *path)

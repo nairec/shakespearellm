@@ -8,6 +8,7 @@
 
 #include "model.h"
 #include "vocab.h"
+#include "generate.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -216,6 +217,132 @@ static void test_gradients(void)
     model_free(model);
 }
 
+static int matrix_matches_batch_update(const matrix *before, const matrix *after,
+                                      const float *gradient_sum, int batch_size,
+                                      float learning_rate)
+{
+    size_t n = (size_t)before->rows * (size_t)before->cols;
+    for (size_t i = 0; i < n; i++)
+    {
+        float expected = before->data[i] - learning_rate * gradient_sum[i] / batch_size;
+        float tolerance = 1e-5f * (1.0f + fabsf(expected));
+        if (fabsf(after->data[i] - expected) > tolerance)
+            return 0;
+    }
+    return 1;
+}
+
+static void add_gradient_to_sum(float *sum, const matrix *gradient)
+{
+    size_t n = (size_t)gradient->rows * (size_t)gradient->cols;
+    for (size_t i = 0; i < n; i++)
+        sum[i] += gradient->data[i];
+}
+
+static void test_batch_gradients_for_size(int batch_size)
+{
+    const int V = 3;
+    const int C = 2;
+    const int H = 4;
+    const float learning_rate = 0.03f;
+    int ids[2];
+    int target;
+    matrix *input;
+    float *sum_dE, *sum_dw1, *sum_dw2;
+    matrix before_E, before_w1, before_w2;
+    Model *model;
+
+    srand(17);
+    model = model_create(V, C, H);
+    matrix_fill(&model->b1, 0.5f);
+    input = matrix_create(1, C * model->E.cols);
+
+    size_t nE = (size_t)model->E.rows * (size_t)model->E.cols;
+    size_t nw1 = (size_t)model->w1.rows * (size_t)model->w1.cols;
+    size_t nw2 = (size_t)model->w2.rows * (size_t)model->w2.cols;
+    sum_dE = calloc(nE, sizeof *sum_dE);
+    sum_dw1 = calloc(nw1, sizeof *sum_dw1);
+    sum_dw2 = calloc(nw2, sizeof *sum_dw2);
+    before_E.rows = model->E.rows;
+    before_E.cols = model->E.cols;
+    before_E.data = calloc(nE, sizeof *before_E.data);
+    before_w1.rows = model->w1.rows;
+    before_w1.cols = model->w1.cols;
+    before_w1.data = calloc(nw1, sizeof *before_w1.data);
+    before_w2.rows = model->w2.rows;
+    before_w2.cols = model->w2.cols;
+    before_w2.data = calloc(nw2, sizeof *before_w2.data);
+    matrix_copy(&before_E, &model->E);
+    matrix_copy(&before_w1, &model->w1);
+    matrix_copy(&before_w2, &model->w2);
+
+    /* First pass: sum independent single-window gradients as the reference. */
+    for (int b = 0; b < batch_size; b++)
+    {
+        ids[0] = b % V;
+        ids[1] = (b + 1) % V;
+        target = (b + 2) % V;
+        for (int t = 0; t < C; t++)
+            for (int k = 0; k < model->E.cols; k++)
+                input->data[t * model->E.cols + k] =
+                    model->E.data[ids[t] * model->E.cols + k];
+
+        model_forward_loss(model, input, target);
+        model_step(model, 0.0f, target, ids);
+        add_gradient_to_sum(sum_dE, &model->dE);
+        add_gradient_to_sum(sum_dw1, &model->dw1);
+        add_gradient_to_sum(sum_dw2, &model->dw2);
+    }
+
+    /* Second pass: the batch path must accumulate the same windows. */
+    matrix_fill(&model->dE, 0.0f);
+    matrix_fill(&model->dw1, 0.0f);
+    matrix_fill(&model->db1, 0.0f);
+    matrix_fill(&model->dw2, 0.0f);
+    matrix_fill(&model->db2, 0.0f);
+    for (int b = 0; b < batch_size; b++)
+    {
+        ids[0] = b % V;
+        ids[1] = (b + 1) % V;
+        target = (b + 2) % V;
+        for (int t = 0; t < C; t++)
+            for (int k = 0; k < model->E.cols; k++)
+                input->data[t * model->E.cols + k] =
+                    model->E.data[ids[t] * model->E.cols + k];
+
+        model_forward_loss(model, input, target);
+        model_compute_step(model, target, ids);
+    }
+
+    model_compute_descent(model, learning_rate, batch_size);
+    char name[96];
+    snprintf(name, sizeof name, "batch B=%d averages E gradients", batch_size);
+    check(matrix_matches_batch_update(&before_E, &model->E, sum_dE,
+                                      batch_size, learning_rate), name);
+    snprintf(name, sizeof name, "batch B=%d averages W1 gradients", batch_size);
+    check(matrix_matches_batch_update(&before_w1, &model->w1, sum_dw1,
+                                      batch_size, learning_rate), name);
+    snprintf(name, sizeof name, "batch B=%d averages W2 gradients", batch_size);
+    check(matrix_matches_batch_update(&before_w2, &model->w2, sum_dw2,
+                                      batch_size, learning_rate), name);
+
+    free(sum_dE);
+    free(sum_dw1);
+    free(sum_dw2);
+    free(before_E.data);
+    free(before_w1.data);
+    free(before_w2.data);
+    matrix_free(input);
+    model_free(model);
+}
+
+static void test_batch_gradients(void)
+{
+    const int batch_sizes[] = {1, 2, 4, 16};
+    for (size_t i = 0; i < sizeof batch_sizes / sizeof batch_sizes[0]; i++)
+        test_batch_gradients_for_size(batch_sizes[i]);
+}
+
 static const char *shakespeare_path(void)
 {
     static const char *candidates[] = {
@@ -289,11 +416,82 @@ static void test_shakespeare_forward(void)
     free(corpus.text);
 }
 
+static void test_hello_overfit(void)
+{
+    const char *line = "Hello, hello\n";
+    char text[13 * 8 + 1];
+    text[0] = '\0';
+    for (int i = 0; i < 8; i++)
+    {
+        strcat(text, line);
+    }
+
+    corpus hello;
+    memset(&hello, 0, sizeof hello);
+    hello.text = text;
+    hello.length = strlen(text);
+    corpus_build_vocab(&hello);
+
+    srand(1);
+    const int context = 6;
+    Model *model = model_create(hello.vocab_size, context, 32);
+    model_train_steps(model, &hello, 4000, 0.1f, 1000, 1);
+
+    float mean = 0.0f;
+    int input_ids[6];
+    int target = 0;
+    matrix *input = matrix_create(1, model->x.cols);
+    for (int n = 0; n < 20; n++)
+    {
+        corpus_sample(&hello, context, input_ids, &target);
+        fill_from_embeddings(model, input_ids, input);
+        mean += model_forward_loss(model, input, target);
+    }
+    mean /= 20.0f;
+    printf("hello mean loss %.6f\n", mean);
+    check(mean < 0.05f, "Hello, hello loss is near zero");
+
+    printf("generate from Hell: ");
+    generate(model, &hello, "Hell", 8, 1.0f, true);
+    printf("\n");
+
+    const char *saved = "test_hello.bin";
+    check(model_save(model, &hello, (char *)saved) == 1, "hello model is saved");
+    Model *loaded = NULL;
+    corpus loaded_corpus;
+    model_load((char *)saved, &loaded, &loaded_corpus);
+    check(loaded != NULL, "saved hello model loads");
+    int same = loaded != NULL
+        && memcmp(loaded->E.data, model->E.data,
+                  (size_t)model->E.rows * (size_t)model->E.cols * sizeof(float)) == 0;
+    check(same, "loaded E matches the saved table");
+
+    FILE *old = fopen("test_old_mark.bin", "wb");
+    check(old != NULL, "old-format file is created");
+    if (old != NULL)
+    {
+        fwrite("SLM1", 1, 4, old);
+        fclose(old);
+    }
+    Model *rejected = NULL;
+    corpus rejected_corpus;
+    model_load("test_old_mark.bin", &rejected, &rejected_corpus);
+    check(rejected == NULL, "a file without the embedding block is rejected");
+
+    matrix_free(input);
+    model_free(model);
+    model_free(loaded);
+    remove(saved);
+    remove("test_old_mark.bin");
+}
+
 int main(void)
 {
     test_create_and_forward();
     test_gradients();
+    test_batch_gradients();
     test_shakespeare_forward();
+    test_hello_overfit();
 
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

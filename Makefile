@@ -37,5 +37,5 @@ $(ACTIVATIONS): $(SRC)/test_activations.c $(SRC)/activations.c $(SRC)/activation
 $(VOCAB): $(SRC)/test_vocab.c $(SRC)/vocab.c $(SRC)/vocab.h $(SRC)/matrices.c $(SRC)/matrices.h
 	$(CC) $(CFLAGS) -o $(VOCAB) $(SRC)/test_vocab.c $(SRC)/vocab.c $(SRC)/matrices.c
 
-$(MODEL): $(SRC)/test_model.c $(SRC)/model.c $(SRC)/model.h $(SRC)/activations.c $(SRC)/activations.h $(SRC)/vocab.c $(SRC)/vocab.h $(SRC)/matrices.c $(SRC)/matrices.h
-	$(CC) $(CFLAGS) -o $(MODEL) $(SRC)/test_model.c $(SRC)/model.c $(SRC)/activations.c $(SRC)/vocab.c $(SRC)/matrices.c -lm
+$(MODEL): $(SRC)/test_model.c $(SRC)/model.c $(SRC)/model.h $(SRC)/activations.c $(SRC)/activations.h $(SRC)/vocab.c $(SRC)/vocab.h $(SRC)/matrices.c $(SRC)/matrices.h $(SRC)/generate.c $(SRC)/generate.h
+	$(CC) $(CFLAGS) -o $(MODEL) $(SRC)/test_model.c $(SRC)/model.c $(SRC)/activations.c $(SRC)/vocab.c $(SRC)/matrices.c $(SRC)/generate.c -lm
