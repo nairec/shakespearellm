@@ -12,21 +12,26 @@ MATRIX = test_matrix$(EXE)
 ACTIVATIONS = test_activations$(EXE)
 VOCAB = test_vocab$(EXE)
 MODEL = test_model$(EXE)
+ATTENTION = test_attention$(EXE)
 MAIN = shakespeare$(EXE)
 
 .PHONY: test run
 
-test: $(MATRIX) $(ACTIVATIONS) $(VOCAB) $(MODEL)
+test: $(MATRIX) $(ACTIVATIONS) $(VOCAB) $(MODEL) $(ATTENTION)
 	./$(MATRIX)
 	./$(ACTIVATIONS)
 	./$(VOCAB)
 	./$(MODEL)
+	./$(ATTENTION)
+
+$(ATTENTION): $(SRC)/test_attention.c $(SRC)/attention.c $(SRC)/attention.h $(SRC)/activations.c $(SRC)/activations.h $(SRC)/matrices.c $(SRC)/matrices.h
+	$(CC) $(CFLAGS) -o $(ATTENTION) $(SRC)/test_attention.c $(SRC)/attention.c $(SRC)/activations.c $(SRC)/matrices.c -lm
 
 run: $(MAIN)
 	./$(MAIN)
 
-$(MAIN): $(SRC)/main.c $(SRC)/model.c $(SRC)/model.h $(SRC)/activations.c $(SRC)/activations.h $(SRC)/vocab.c $(SRC)/vocab.h $(SRC)/matrices.c $(SRC)/matrices.h $(SRC)/generate.c $(SRC)/generate.h
-	$(CC) $(CFLAGS) -o $(MAIN) $(SRC)/main.c $(SRC)/model.c $(SRC)/activations.c $(SRC)/vocab.c $(SRC)/matrices.c $(SRC)/generate.c -lm
+$(MAIN): $(SRC)/main.c $(SRC)/model.c $(SRC)/model.h $(SRC)/attention.c $(SRC)/attention.h $(SRC)/activations.c $(SRC)/activations.h $(SRC)/vocab.c $(SRC)/vocab.h $(SRC)/matrices.c $(SRC)/matrices.h $(SRC)/generate.c $(SRC)/generate.h
+	$(CC) $(CFLAGS) -o $(MAIN) $(SRC)/main.c $(SRC)/model.c $(SRC)/attention.c $(SRC)/activations.c $(SRC)/vocab.c $(SRC)/matrices.c $(SRC)/generate.c -lm
 
 $(MATRIX): $(SRC)/test_matrix.c $(SRC)/matrices.c $(SRC)/matrices.h
 	$(CC) $(CFLAGS) -o $(MATRIX) $(SRC)/test_matrix.c $(SRC)/matrices.c
@@ -37,5 +42,5 @@ $(ACTIVATIONS): $(SRC)/test_activations.c $(SRC)/activations.c $(SRC)/activation
 $(VOCAB): $(SRC)/test_vocab.c $(SRC)/vocab.c $(SRC)/vocab.h $(SRC)/matrices.c $(SRC)/matrices.h
 	$(CC) $(CFLAGS) -o $(VOCAB) $(SRC)/test_vocab.c $(SRC)/vocab.c $(SRC)/matrices.c
 
-$(MODEL): $(SRC)/test_model.c $(SRC)/model.c $(SRC)/model.h $(SRC)/activations.c $(SRC)/activations.h $(SRC)/vocab.c $(SRC)/vocab.h $(SRC)/matrices.c $(SRC)/matrices.h $(SRC)/generate.c $(SRC)/generate.h
-	$(CC) $(CFLAGS) -o $(MODEL) $(SRC)/test_model.c $(SRC)/model.c $(SRC)/activations.c $(SRC)/vocab.c $(SRC)/matrices.c $(SRC)/generate.c -lm
+$(MODEL): $(SRC)/test_model.c $(SRC)/model.c $(SRC)/model.h $(SRC)/attention.c $(SRC)/attention.h $(SRC)/activations.c $(SRC)/activations.h $(SRC)/vocab.c $(SRC)/vocab.h $(SRC)/matrices.c $(SRC)/matrices.h $(SRC)/generate.c $(SRC)/generate.h
+	$(CC) $(CFLAGS) -o $(MODEL) $(SRC)/test_model.c $(SRC)/model.c $(SRC)/attention.c $(SRC)/activations.c $(SRC)/vocab.c $(SRC)/matrices.c $(SRC)/generate.c -lm

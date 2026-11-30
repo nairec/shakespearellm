@@ -220,3 +220,35 @@ void matrix_matmul(matrix *a, matrix *b, matrix *out)
         }
     }
 }
+
+void matrix_mla(matrix *a, matrix *b, matrix *c, matrix *out)
+{
+    if (a->cols != b->rows ||
+        (c->rows != 1 && c->rows != a->rows) || c->cols != b->cols ||
+        out->rows != a->rows || out->cols != b->cols)
+    {
+        fprintf(stderr,
+            "matrix_mla: incompatible shapes a (%d, %d), b (%d, %d), c (%d, %d), out (%d, %d)\n",
+            a->rows, a->cols, b->rows, b->cols,
+            c->rows, c->cols, out->rows, out->cols);
+        exit(EXIT_FAILURE);
+    }
+
+    size_t a_rows = (size_t)a->rows;
+    size_t a_cols = (size_t)a->cols;
+    size_t b_cols = (size_t)b->cols;
+    for (size_t i = 0; i < a_rows; i++)
+    {
+        for (size_t j = 0; j < b_cols; j++)
+        {
+            size_t c_index = c->rows == 1 ? j : i * b_cols + j;
+            float value = c->data[c_index];
+            for (size_t k = 0; k < a_cols; k++)
+            {
+                value += a->data[i * a_cols + k] *
+                         b->data[k * b_cols + j];
+            }
+            out->data[i * b_cols + j] = value;
+        }
+    }
+}

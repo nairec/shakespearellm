@@ -2,12 +2,14 @@
 #define MODEL_H
 
 #include "matrices.h"
+#include "attention.h"
 #include "vocab.h"
 
 typedef struct {
     int vocab_size;   /* V */
     int context;      /* C */
     int hidden;       /* H */
+    attention_head attention;
     matrix w1;        /* (C*D, H) */
     matrix dw1;       /* gradients of w1 */
     matrix step_dw1;  /* per-window gradient scratch */
@@ -26,6 +28,8 @@ typedef struct {
 
     /* cache for backpropagation */
     matrix x;         /* (1, C*D) */
+    matrix input_sequence; /* embeddings before attention, (C, D) */
+    matrix dx_sequence; /* gradient propagated to embedding sequence, (C, D) */
     matrix dx;        /* gradients of x */
     matrix z1;        /* (1, H) */
     matrix dz1;       /* gradients of z1 */

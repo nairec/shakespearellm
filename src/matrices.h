@@ -34,4 +34,7 @@ void matrix_transpose(matrix* a, matrix* out);
 
 void matrix_matmul(matrix* a, matrix* b, matrix* out);
 
+/* Computes out = a * b + c. */
+void matrix_mla(matrix* a, matrix* b, matrix* c, matrix* out);
+
 #endif
