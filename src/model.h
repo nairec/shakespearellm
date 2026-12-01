@@ -5,11 +5,16 @@
 #include "attention.h"
 #include "vocab.h"
 
+typedef enum { OPTIMIZER_SGD, OPTIMIZER_ADAM } optimizer_kind;
+
 typedef struct {
     int vocab_size;   /* V */
     int context;      /* C */
     int hidden;       /* H */
-    attention_head attention;
+    optimizer_kind optimizer;
+    unsigned long long adam_step;
+    attention_head attention1;
+    attention_head attention2;
     matrix w1;        /* (C*D, H) */
     matrix dw1;       /* gradients of w1 */
     matrix step_dw1;  /* per-window gradient scratch */
@@ -26,10 +31,24 @@ typedef struct {
     matrix db2;       /* gradients of b2 */
     matrix step_db2;  /* per-window gradient scratch */
 
+    /* momentum parameters for Adam optimization */
+    matrix mE, vE;       /* (V, D) */
+    matrix mw2, vw2;     /* same shape as w2 */
+    matrix mw1, vw1, mb1, vb1, mb2, vb2;
+
+    matrix mWq1, vWq1, mWk1, vWk1, mWv1, vWv1, mWo1, vWo1;
+    matrix mbq1, vbq1, mbk1, vbk1, mbv1, vbv1, mbo1, vbo1;
+    matrix mnorm_scale1, vnorm_scale1, mnorm_bias1, vnorm_bias1;
+
+    matrix mWq2, vWq2, mWk2, vWk2, mWv2, vWv2, mWo2, vWo2;
+    matrix mbq2, vbq2, mbk2, vbk2, mbv2, vbv2, mbo2, vbo2;
+    matrix mnorm_scale2, vnorm_scale2, mnorm_bias2, vnorm_bias2;
+
     /* cache for backpropagation */
     matrix x;         /* (1, C*D) */
     matrix input_sequence; /* embeddings before attention, (C, D) */
     matrix dx_sequence; /* gradient propagated to embedding sequence, (C, D) */
+    matrix dinput_sequence; /* gradient propagated through first block, (C, D) */
     matrix dx;        /* gradients of x */
     matrix z1;        /* (1, H) */
     matrix dz1;       /* gradients of z1 */

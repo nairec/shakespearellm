@@ -343,6 +343,61 @@ static void test_batch_gradients(void)
         test_batch_gradients_for_size(batch_sizes[i]);
 }
 
+static void test_adam_update(void)
+{
+    Model *model = model_create(3, 2, 4);
+    model->optimizer = OPTIMIZER_ADAM;
+    model->adam_step = 0;
+    const size_t index = 0;
+    const float initial = model->E.data[index];
+    matrix_fill(&model->dE, 0.0f);
+    model->dE.data[index] = 2.0f;
+
+    model_compute_descent(model, 0.001f, 1);
+
+    check(model->adam_step == 1, "Adam step counter starts at one after first update");
+    check(fabsf(model->mE.data[index] - 0.2f) < 1e-6f,
+          "Adam first moment uses the expected beta1 update");
+    check(fabsf(model->vE.data[index] - 0.004f) < 1e-6f,
+          "Adam second moment uses the expected beta2 update");
+    check(fabsf(model->E.data[index] - (initial - 0.001f)) < 1e-6f,
+          "Adam bias-corrected first update has the expected size");
+    model_free(model);
+}
+
+static void test_context_64_adam_batch(void)
+{
+    char text[129];
+    for (int i = 0; i < 128; i++)
+        text[i] = (i % 2 == 0) ? 'a' : 'b';
+    text[128] = '\0';
+
+    corpus data;
+    memset(&data, 0, sizeof data);
+    data.text = text;
+    data.length = 128;
+    corpus_build_vocab(&data);
+
+    Model *model = model_create(data.vocab_size, 64, 4);
+    model->optimizer = OPTIMIZER_ADAM;
+    model_train_steps(model, &data, 1, 0.001f, 1, 2);
+
+    int finite_parameters = 1;
+    for (int b = 0; b < 2; b++)
+    {
+        attention_head *head = b == 0 ? &model->attention1 : &model->attention2;
+        for (size_t i = 0; i < (size_t)head->output.rows * head->output.cols; i++)
+            if (!isfinite(head->output.data[i]))
+                finite_parameters = 0;
+    }
+    check(model->context == 64 && model->attention1.C == 64 &&
+          model->attention2.C == 64, "both attention blocks accept context 64");
+    check(model->adam_step == 1, "context-64 batch performs one Adam update");
+    check(finite_parameters, "context-64 forward and backward stay finite");
+
+    model_free(model);
+}
+
 static const char *shakespeare_path(void)
 {
     static const char *candidates[] = {
@@ -490,6 +545,8 @@ int main(void)
     test_create_and_forward();
     test_gradients();
     test_batch_gradients();
+    test_adam_update();
+    test_context_64_adam_batch();
     test_shakespeare_forward();
     test_hello_overfit();
 

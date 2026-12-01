@@ -10,7 +10,7 @@
 #include <stdlib.h>
 
 #define D 16
-#define MODEL_FILE_MARK "SLM3"
+#define MODEL_FILE_MARK "SLM4"
 #define MODEL_FILE_MARK_SIZE (sizeof(MODEL_FILE_MARK) - 1)
 
 static int write_matrix(FILE *file, const matrix *m)
@@ -23,6 +23,26 @@ static int read_matrix(FILE *file, matrix *m)
 {
     size_t n = (size_t)m->rows * (size_t)m->cols;
     return fread(m->data, sizeof *m->data, n, file) == n;
+}
+
+static int write_attention(FILE *file, const attention_head *head)
+{
+    return write_matrix(file, &head->Wq) && write_matrix(file, &head->Wk) &&
+           write_matrix(file, &head->Wv) && write_matrix(file, &head->Wo) &&
+           write_matrix(file, &head->bq) && write_matrix(file, &head->bk) &&
+           write_matrix(file, &head->bv) && write_matrix(file, &head->bo) &&
+           write_matrix(file, &head->norm_scale) &&
+           write_matrix(file, &head->norm_bias);
+}
+
+static int read_attention(FILE *file, attention_head *head)
+{
+    return read_matrix(file, &head->Wq) && read_matrix(file, &head->Wk) &&
+           read_matrix(file, &head->Wv) && read_matrix(file, &head->Wo) &&
+           read_matrix(file, &head->bq) && read_matrix(file, &head->bk) &&
+           read_matrix(file, &head->bv) && read_matrix(file, &head->bo) &&
+           read_matrix(file, &head->norm_scale) &&
+           read_matrix(file, &head->norm_bias);
 }
 
 static void matrix_own(matrix *dst, int rows, int cols)
@@ -38,11 +58,51 @@ static void matrix_release(matrix *m)
     m->data = NULL;
 }
 
+static void own_moment_pair(matrix *m, matrix *v, int rows, int cols)
+{
+    matrix_own(m, rows, cols);
+    matrix_own(v, rows, cols);
+}
+
 static void matrix_accumulate(matrix *sum, const matrix *value)
 {
     size_t n = (size_t)sum->rows * (size_t)sum->cols;
     for (size_t i = 0; i < n; i++)
         sum->data[i] += value->data[i];
+}
+
+static void update_parameter(matrix *p, const matrix *g, matrix *m, matrix *v,
+                             float lr, int batch_size,
+                             unsigned long long step, optimizer_kind opt)
+{
+    const size_t count = (size_t)p->rows * (size_t)p->cols;
+
+    if (opt == OPTIMIZER_SGD)
+    {
+        for (size_t i = 0; i < count; i++)
+        {
+            p->data[i] -= lr * (g->data[i] / (float)batch_size);
+        }
+        return;
+    }
+
+    const float beta1 = 0.9f;
+    const float beta2 = 0.999f;
+    const float epsilon = 1e-8f;
+    const float correction1 = 1.0f - powf(beta1, (float)step);
+    const float correction2 = 1.0f - powf(beta2, (float)step);
+
+    for (size_t i = 0; i < count; i++)
+    {
+        const float gradient = g->data[i] / (float)batch_size;
+
+        m->data[i] = beta1 * m->data[i] + (1.0f - beta1) * gradient;
+        v->data[i] = beta2 * v->data[i] + (1.0f - beta2) * gradient * gradient;
+
+        const float corrected_m = m->data[i] / correction1;
+        const float corrected_v = v->data[i] / correction2;
+        p->data[i] -= lr * corrected_m / (sqrtf(corrected_v) + epsilon);
+    }
 }
 
 static void model_zero_batch_gradients(Model *model)
@@ -52,7 +112,8 @@ static void model_zero_batch_gradients(Model *model)
     matrix_fill(&model->dw2, 0.0f);
     matrix_fill(&model->db2, 0.0f);
     matrix_fill(&model->dE, 0.0f);
-    attention_zero_gradients(&model->attention);
+    attention_zero_gradients(&model->attention1);
+    attention_zero_gradients(&model->attention2);
 }
 
 static void attention_head_create(attention_head *head, int context)
@@ -153,8 +214,11 @@ Model *model_create(int vocab_size, int context_size, int hidden_size)
     model->vocab_size = vocab_size;
     model->context = context_size;
     model->hidden = hidden_size;
+    model->optimizer = OPTIMIZER_SGD;
+    model->adam_step = 0;
 
-    attention_head_create(&model->attention, context_size);
+    attention_head_create(&model->attention1, context_size);
+    attention_head_create(&model->attention2, context_size);
 
     matrix_own(&model->E, vocab_size, D);
     matrix_own(&model->dE, vocab_size, D);
@@ -172,9 +236,36 @@ Model *model_create(int vocab_size, int context_size, int hidden_size)
     matrix_own(&model->step_db2, 1, vocab_size);
     matrix_own(&model->step_dE, vocab_size, D);
 
+    own_moment_pair(&model->mE, &model->vE, vocab_size, D);
+    own_moment_pair(&model->mw2, &model->vw2, hidden_size, vocab_size);
+    own_moment_pair(&model->mw1, &model->vw1, input, hidden_size);
+    own_moment_pair(&model->mb1, &model->vb1, 1, hidden_size);
+    own_moment_pair(&model->mb2, &model->vb2, 1, vocab_size);
+    own_moment_pair(&model->mWq1, &model->vWq1, D, D);
+    own_moment_pair(&model->mWk1, &model->vWk1, D, D);
+    own_moment_pair(&model->mWv1, &model->vWv1, D, D);
+    own_moment_pair(&model->mWo1, &model->vWo1, D, D);
+    own_moment_pair(&model->mbq1, &model->vbq1, 1, D);
+    own_moment_pair(&model->mbk1, &model->vbk1, 1, D);
+    own_moment_pair(&model->mbv1, &model->vbv1, 1, D);
+    own_moment_pair(&model->mbo1, &model->vbo1, 1, D);
+    own_moment_pair(&model->mnorm_scale1, &model->vnorm_scale1, 1, D);
+    own_moment_pair(&model->mnorm_bias1, &model->vnorm_bias1, 1, D);
+    own_moment_pair(&model->mWq2, &model->vWq2, D, D);
+    own_moment_pair(&model->mWk2, &model->vWk2, D, D);
+    own_moment_pair(&model->mWv2, &model->vWv2, D, D);
+    own_moment_pair(&model->mWo2, &model->vWo2, D, D);
+    own_moment_pair(&model->mbq2, &model->vbq2, 1, D);
+    own_moment_pair(&model->mbk2, &model->vbk2, 1, D);
+    own_moment_pair(&model->mbv2, &model->vbv2, 1, D);
+    own_moment_pair(&model->mbo2, &model->vbo2, 1, D);
+    own_moment_pair(&model->mnorm_scale2, &model->vnorm_scale2, 1, D);
+    own_moment_pair(&model->mnorm_bias2, &model->vnorm_bias2, 1, D);
+
     matrix_own(&model->x, 1, input);
     matrix_own(&model->input_sequence, context_size, D);
     matrix_own(&model->dx_sequence, context_size, D);
+    matrix_own(&model->dinput_sequence, context_size, D);
     matrix_own(&model->dx, 1, input);
     matrix_own(&model->z1, 1, hidden_size);
     matrix_own(&model->dz1, 1, hidden_size);
@@ -212,7 +303,8 @@ void model_free(Model *model)
         return;
     }
 
-    attention_head_free(&model->attention);
+    attention_head_free(&model->attention1);
+    attention_head_free(&model->attention2);
 
     matrix_release(&model->w1);
     matrix_release(&model->dw1);
@@ -229,9 +321,29 @@ void model_free(Model *model)
     matrix_release(&model->db2);
     matrix_release(&model->step_db2);
     matrix_release(&model->step_dE);
+    matrix *moments[] = {
+        &model->mE, &model->vE, &model->mw2, &model->vw2,
+        &model->mw1, &model->vw1, &model->mb1, &model->vb1,
+        &model->mb2, &model->vb2,
+        &model->mWq1, &model->vWq1, &model->mWk1, &model->vWk1,
+        &model->mWv1, &model->vWv1, &model->mWo1, &model->vWo1,
+        &model->mbq1, &model->vbq1, &model->mbk1, &model->vbk1,
+        &model->mbv1, &model->vbv1, &model->mbo1, &model->vbo1,
+        &model->mnorm_scale1, &model->vnorm_scale1,
+        &model->mnorm_bias1, &model->vnorm_bias1,
+        &model->mWq2, &model->vWq2, &model->mWk2, &model->vWk2,
+        &model->mWv2, &model->vWv2, &model->mWo2, &model->vWo2,
+        &model->mbq2, &model->vbq2, &model->mbk2, &model->vbk2,
+        &model->mbv2, &model->vbv2, &model->mbo2, &model->vbo2,
+        &model->mnorm_scale2, &model->vnorm_scale2,
+        &model->mnorm_bias2, &model->vnorm_bias2
+    };
+    for (size_t i = 0; i < sizeof moments / sizeof moments[0]; i++)
+        matrix_release(moments[i]);
     matrix_release(&model->x);
     matrix_release(&model->input_sequence);
     matrix_release(&model->dx_sequence);
+    matrix_release(&model->dinput_sequence);
     matrix_release(&model->dx);
     matrix_release(&model->z1);
     matrix_release(&model->dz1);
@@ -251,11 +363,13 @@ void model_forward(Model *model, matrix *one_hot_x)
 {
     matrix sequence = {model->context, D, one_hot_x->data};
     matrix_copy(&model->input_sequence, &sequence);
-    attention_forward(&model->attention, &sequence, &model->attention.output);
+    attention_forward(&model->attention1, &sequence, &model->attention1.output);
+    attention_forward(&model->attention2, &model->attention1.output,
+                      &model->attention2.output);
 
     /* The existing dense classifier consumes the attended sequence. */
     matrix attended_flat = {1, model->context * D,
-                            model->attention.output.data};
+                            model->attention2.output.data};
     matrix_copy(&model->x, &attended_flat);
 
     // z1 = x * w1 + b1
@@ -306,8 +420,10 @@ void model_compute_step(Model *model, int target_id, int* input_ids)
     matrix_matmul(&model->dh, &model->w1_transposed, &model->dx);
 
     matrix output_grad_sequence = {model->context, D, model->dx.data};
-    attention_backward(&model->attention, &model->input_sequence,
+    attention_backward(&model->attention2, &model->attention1.output,
                        &output_grad_sequence, &model->dx_sequence);
+    attention_backward(&model->attention1, &model->input_sequence,
+                       &model->dx_sequence, &model->dinput_sequence);
 
     matrix_fill(&model->step_dE, 0.0f);
     for (int t = 0; t < model->context; t++)
@@ -316,7 +432,7 @@ void model_compute_step(Model *model, int target_id, int* input_ids)
         for (int k = 0; k < D; k++)
         {
             model->step_dE.data[id * D + k] +=
-                model->dx_sequence.data[t * D + k];
+                model->dinput_sequence.data[t * D + k];
         }
     }
 
@@ -339,38 +455,63 @@ void model_compute_descent(Model *model, float lr, int batch_size)
         fprintf(stderr, "model_compute_descent: batch_size must be positive\n");
         return;
     }
-    // ------ Adjust weights and biases ------
-    size_t n = (size_t)model->w1.rows * (size_t)model->w1.cols;
-    for (size_t i = 0; i < n; i++)
+    if (model->optimizer == OPTIMIZER_ADAM)
     {
-         model->w1.data[i] -= lr * (model->dw1.data[i] / batch_size);
+        model->adam_step++;
     }
+    unsigned long long step = model->adam_step;
+    update_parameter(&model->w1, &model->dw1, &model->mw1, &model->vw1,
+                     lr, batch_size, step, model->optimizer);
+    update_parameter(&model->b1, &model->db1, &model->mb1, &model->vb1,
+                     lr, batch_size, step, model->optimizer);
+    update_parameter(&model->w2, &model->dw2, &model->mw2, &model->vw2,
+                     lr, batch_size, step, model->optimizer);
+    update_parameter(&model->b2, &model->db2, &model->mb2, &model->vb2,
+                     lr, batch_size, step, model->optimizer);
+    update_parameter(&model->E, &model->dE, &model->mE, &model->vE,
+                     lr, batch_size, step, model->optimizer);
 
-    n = (size_t)model->b1.rows * (size_t)model->b1.cols;
-    for (size_t i = 0; i < n; i++)
-    {
-        model->b1.data[i] -= lr * (model->db1.data[i] / batch_size);
-    }
+    update_parameter(&model->attention1.Wq, &model->attention1.dWq,
+                     &model->mWq1, &model->vWq1, lr, batch_size, step, model->optimizer);
+    update_parameter(&model->attention1.Wk, &model->attention1.dWk,
+                     &model->mWk1, &model->vWk1, lr, batch_size, step, model->optimizer);
+    update_parameter(&model->attention1.Wv, &model->attention1.dWv,
+                     &model->mWv1, &model->vWv1, lr, batch_size, step, model->optimizer);
+    update_parameter(&model->attention1.Wo, &model->attention1.dWo,
+                     &model->mWo1, &model->vWo1, lr, batch_size, step, model->optimizer);
+    update_parameter(&model->attention1.bq, &model->attention1.dbq,
+                     &model->mbq1, &model->vbq1, lr, batch_size, step, model->optimizer);
+    update_parameter(&model->attention1.bk, &model->attention1.dbk,
+                     &model->mbk1, &model->vbk1, lr, batch_size, step, model->optimizer);
+    update_parameter(&model->attention1.bv, &model->attention1.dbv,
+                     &model->mbv1, &model->vbv1, lr, batch_size, step, model->optimizer);
+    update_parameter(&model->attention1.bo, &model->attention1.dbo,
+                     &model->mbo1, &model->vbo1, lr, batch_size, step, model->optimizer);
+    update_parameter(&model->attention1.norm_scale, &model->attention1.dnorm_scale,
+                     &model->mnorm_scale1, &model->vnorm_scale1, lr, batch_size, step, model->optimizer);
+    update_parameter(&model->attention1.norm_bias, &model->attention1.dnorm_bias,
+                     &model->mnorm_bias1, &model->vnorm_bias1, lr, batch_size, step, model->optimizer);
 
-    n = (size_t)model->w2.rows * (size_t)model->w2.cols;
-    for (size_t i = 0; i < n; i++)
-    {
-        model->w2.data[i] -= lr * (model->dw2.data[i] / batch_size);
-    }
-
-    n = (size_t)model->b2.rows * (size_t)model->b2.cols;
-    for (size_t i = 0; i < n; i++)
-    {
-        model->b2.data[i] -= lr * (model->db2.data[i] / batch_size);
-    }
-
-    n = (size_t)model->E.rows * (size_t)model->E.cols;
-    for (size_t i = 0; i < n; i++)
-    {
-        model->E.data[i] -= lr * (model->dE.data[i] / batch_size);
-    }
-
-    attention_apply_descent(&model->attention, lr, batch_size);
+    update_parameter(&model->attention2.Wq, &model->attention2.dWq,
+                     &model->mWq2, &model->vWq2, lr, batch_size, step, model->optimizer);
+    update_parameter(&model->attention2.Wk, &model->attention2.dWk,
+                     &model->mWk2, &model->vWk2, lr, batch_size, step, model->optimizer);
+    update_parameter(&model->attention2.Wv, &model->attention2.dWv,
+                     &model->mWv2, &model->vWv2, lr, batch_size, step, model->optimizer);
+    update_parameter(&model->attention2.Wo, &model->attention2.dWo,
+                     &model->mWo2, &model->vWo2, lr, batch_size, step, model->optimizer);
+    update_parameter(&model->attention2.bq, &model->attention2.dbq,
+                     &model->mbq2, &model->vbq2, lr, batch_size, step, model->optimizer);
+    update_parameter(&model->attention2.bk, &model->attention2.dbk,
+                     &model->mbk2, &model->vbk2, lr, batch_size, step, model->optimizer);
+    update_parameter(&model->attention2.bv, &model->attention2.dbv,
+                     &model->mbv2, &model->vbv2, lr, batch_size, step, model->optimizer);
+    update_parameter(&model->attention2.bo, &model->attention2.dbo,
+                     &model->mbo2, &model->vbo2, lr, batch_size, step, model->optimizer);
+    update_parameter(&model->attention2.norm_scale, &model->attention2.dnorm_scale,
+                     &model->mnorm_scale2, &model->vnorm_scale2, lr, batch_size, step, model->optimizer);
+    update_parameter(&model->attention2.norm_bias, &model->attention2.dnorm_bias,
+                     &model->mnorm_bias2, &model->vnorm_bias2, lr, batch_size, step, model->optimizer);
 }
 
 /* Compatibility helper for single-window callers and gradient checks. */
@@ -458,21 +599,13 @@ int model_save(Model *model, corpus *corpus, char *path)
     };
     size_t e_n = (size_t)model->E.rows * (size_t)model->E.cols;
 
-    /* SLM3 order: header, vocabulary, E, attention parameters, MLP parameters. */
+    /* SLM4 order: header, vocabulary, E, both attention blocks, MLP parameters. */
     int ok = fwrite(MODEL_FILE_MARK, 1, MODEL_FILE_MARK_SIZE, file) == MODEL_FILE_MARK_SIZE
         && fwrite(dims, sizeof(int32_t), 3, file) == 3
         && fwrite(corpus->chars, 1, (size_t)corpus->vocab_size, file) == (size_t)corpus->vocab_size
         && fwrite(model->E.data, sizeof(float), e_n, file) == e_n
-        && write_matrix(file, &model->attention.Wq)
-        && write_matrix(file, &model->attention.Wk)
-        && write_matrix(file, &model->attention.Wv)
-        && write_matrix(file, &model->attention.Wo)
-        && write_matrix(file, &model->attention.bq)
-        && write_matrix(file, &model->attention.bk)
-        && write_matrix(file, &model->attention.bv)
-        && write_matrix(file, &model->attention.bo)
-        && write_matrix(file, &model->attention.norm_scale)
-        && write_matrix(file, &model->attention.norm_bias)
+        && write_attention(file, &model->attention1)
+        && write_attention(file, &model->attention2)
         && write_matrix(file, &model->w1)
         && write_matrix(file, &model->b1)
         && write_matrix(file, &model->w2)
@@ -558,16 +691,8 @@ void model_load(char *path, Model **model, corpus *corpus)
     size_t e_n = (size_t)new_model->E.rows * (size_t)new_model->E.cols;
 
     int ok = fread(new_model->E.data, sizeof(float), e_n, file) == e_n
-        && read_matrix(file, &new_model->attention.Wq)
-        && read_matrix(file, &new_model->attention.Wk)
-        && read_matrix(file, &new_model->attention.Wv)
-        && read_matrix(file, &new_model->attention.Wo)
-        && read_matrix(file, &new_model->attention.bq)
-        && read_matrix(file, &new_model->attention.bk)
-        && read_matrix(file, &new_model->attention.bv)
-        && read_matrix(file, &new_model->attention.bo)
-        && read_matrix(file, &new_model->attention.norm_scale)
-        && read_matrix(file, &new_model->attention.norm_bias)
+        && read_attention(file, &new_model->attention1)
+        && read_attention(file, &new_model->attention2)
         && read_matrix(file, &new_model->w1)
         && read_matrix(file, &new_model->b1)
         && read_matrix(file, &new_model->w2)
