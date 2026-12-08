@@ -6,15 +6,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
-void generate(Model *model, corpus* corpus, char *prompt, int n_chars, float temperature, bool greedy)
+void generate(Model *model, const corpus *data, const char *prompt, int n_tokens,
+              float temperature, bool greedy)
 {
     if (model == NULL)
     {
         fprintf(stderr, "generate: model is null\n");
         return;
     }
-    if (corpus == NULL)
+    if (data == NULL)
     {
         fprintf(stderr, "generate: corpus is null\n");
         return;
@@ -30,46 +35,41 @@ void generate(Model *model, corpus* corpus, char *prompt, int n_chars, float tem
         return;
     }
 
-    int context = model->context;
-    char buffer[context];
-    int prompt_len = prompt == NULL ? 0 : (int)strlen(prompt);
-    int start = prompt_len > context ? prompt_len - context : 0;
-    int copy = prompt_len - start;
-    int pad = context - copy;
-    int c;
-    int embed = model->E.cols;
-    matrix *input_vects = matrix_create(1, context * embed);
+    if (model->vocab_size != BPE_BASE_VOCAB_SIZE + data->bpe.merge_count)
+    {
+        fprintf(stderr, "generate: incompatible BPE vocabulary\n");
+        return;
+    }
+
+    int *prompt_ids;
+    size_t prompt_count;
+    if (!bpe_encode(&data->bpe, (const unsigned char *)prompt, strlen(prompt),
+                    &prompt_ids, &prompt_count))
+    {
+        fprintf(stderr, "generate: could not encode prompt\n");
+        return;
+    }
+
+    size_t context = (size_t)model->context;
+    int ids[context];
+    size_t copy = prompt_count < context ? prompt_count : context;
+    size_t pad = context - copy;
+    for (size_t i = 0; i < pad; i++)
+        ids[i] = ' ';
+    if (copy > 0)
+        memcpy(ids + pad, prompt_ids + prompt_count - copy, copy * sizeof *ids);
+    free(prompt_ids);
+
+    matrix *input_vects = matrix_create(model->context, model->E.cols);
     matrix *logits_scaled = matrix_create(1, model->vocab_size);
 
-    for (int i = 0; i < pad; i++)
-        buffer[i] = ' ';
-    for (int i = 0; i < copy; i++)
-        buffer[pad + i] = prompt[start + i];
-
-    for (int i = 0; i < n_chars; i++)
+#ifdef _WIN32
+    fflush(stdout);
+    int stdout_mode = _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    for (int i = 0; i < n_tokens; i++)
     {
-        int ids[context];
-        for (c = 0; c < context; c++)
-        {
-            ids[c] = vocab_encode_char(corpus, buffer[c]);
-            if (ids[c] == -1)
-            {
-                fprintf(stderr, "generate: character not on the model's vocabulary");
-                matrix_free(input_vects);
-                matrix_free(logits_scaled);
-                return;
-            }
-        }
-
-        /* Concatenate each context character's embedding row into the input vector. */
-        for (int t = 0; t < context; t++)
-        {
-            int id = ids[t];
-            for (int k = 0; k < embed; k++)
-            {
-                input_vects->data[t * embed + k] = model->E.data[id * embed + k];
-            }
-        }
+        model_embed_window(model, ids, input_vects);
         model_forward(model, input_vects);
 
         // If greedy mode is activated, highest probability logit is taken as next character
@@ -108,14 +108,23 @@ void generate(Model *model, corpus* corpus, char *prompt, int n_chars, float tem
             }
         }
 
-        char predicted_char = vocab_decode_char(corpus, best);
-        fprintf(stdout, "%c", predicted_char);
-        for (c = 0; c < context - 1; c++)
+        unsigned char bytes[BPE_MAX_TOKEN_BYTES];
+        size_t length = bpe_decode_token(&data->bpe, best, bytes, sizeof bytes);
+        if (length == 0 || fwrite(bytes, 1, length, stdout) != length)
         {
-            buffer[c] = buffer[c+1];
+            fprintf(stderr, "generate: could not write token %d\n", best);
+            break;
         }
-        buffer[c] = predicted_char;
+        memmove(ids, ids + 1, (context - 1) * sizeof *ids);
+        ids[context - 1] = best;
     }
+#ifdef _WIN32
+    if (stdout_mode != -1)
+    {
+        fflush(stdout);
+        _setmode(_fileno(stdout), stdout_mode);
+    }
+#endif
     matrix_free(input_vects);
     matrix_free(logits_scaled);
 }

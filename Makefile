@@ -1,5 +1,5 @@
 CC = gcc
-CFLAGS = -Wall -Wextra
+CFLAGS = -Wall -Wextra -O2
 SRC = src
 
 ifeq ($(OS),Windows_NT)
@@ -29,7 +29,7 @@ $(ATTENTION): $(SRC)/test_attention.c $(SRC)/attention.c $(SRC)/attention.h $(SR
 	$(CC) $(CFLAGS) -o $(ATTENTION) $(SRC)/test_attention.c $(SRC)/attention.c $(SRC)/activations.c $(SRC)/matrices.c -lm
 
 run: $(MAIN)
-	./$(MAIN)
+	./$(MAIN) $(ARGS)
 
 toy: $(TOY_TEST)
 	./$(TOY_TEST) $(ARGS)

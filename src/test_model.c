@@ -11,6 +11,7 @@
 #include "generate.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -148,25 +149,12 @@ static void check_one_gradient(Model *model, matrix *one_hot, int target,
     check(fabsf(analytic) > 1e-4f && error < 1e-2f, name);
 }
 
-static void fill_from_embeddings(Model *model, int *input_ids, matrix *input)
-{
-    int embed = model->E.cols;
-    for (int t = 0; t < model->context; t++)
-    {
-        int id = input_ids[t];
-        for (int k = 0; k < embed; k++)
-        {
-            input->data[t * embed + k] = model->E.data[id * embed + k];
-        }
-    }
-}
-
 static void check_embedding_gradient(Model *model, matrix *input, int target,
                                      int *input_ids)
 {
     const float eps = 1e-3f;
 
-    fill_from_embeddings(model, input_ids, input);
+    model_embed_window(model, input_ids, input);
     model_forward_loss(model, input, target);
     model_step(model, 0.0f, target, input_ids);
 
@@ -175,11 +163,11 @@ static void check_embedding_gradient(Model *model, matrix *input, int target,
     float original = model->E.data[index];
 
     model->E.data[index] = original + eps;
-    fill_from_embeddings(model, input_ids, input);
+    model_embed_window(model, input_ids, input);
     float loss_plus = model_forward_loss(model, input, target);
 
     model->E.data[index] = original - eps;
-    fill_from_embeddings(model, input_ids, input);
+    model_embed_window(model, input_ids, input);
     float loss_minus = model_forward_loss(model, input, target);
     model->E.data[index] = original;
 
@@ -215,6 +203,29 @@ static void test_gradients(void)
 
     matrix_free(one_hot);
     model_free(model);
+}
+
+static void test_repeated_bpe_gradient(void)
+{
+    char text[] = "abababa";
+    corpus data = {.text = text, .length = sizeof text - 1};
+    int trained = bpe_train(&data);
+    check(trained && data.bpe.merge_count == 2, "BPE creates the merged test ID");
+    if (!trained || data.bpe.merge_count != 2)
+    {
+        free(data.token_ids);
+        return;
+    }
+
+    srand(1);
+    Model *model = model_create(BPE_BASE_VOCAB_SIZE + data.bpe.merge_count, 2, 4);
+    matrix_fill(&model->b1, 0.5f);
+    matrix *input = matrix_create(2, model->E.cols);
+    int repeated[] = {256, 256};
+    check_embedding_gradient(model, input, 'a', repeated);
+    matrix_free(input);
+    model_free(model);
+    free(data.token_ids);
 }
 
 static int matrix_matches_batch_update(const matrix *before, const matrix *after,
@@ -367,20 +378,15 @@ static void test_adam_update(void)
 
 static void test_context_64_adam_batch(void)
 {
-    char text[129];
-    for (int i = 0; i < 128; i++)
-        text[i] = (i % 2 == 0) ? 'a' : 'b';
-    text[128] = '\0';
+    int tokens[128];
+    for (size_t i = 0; i < sizeof tokens / sizeof tokens[0]; i++)
+        tokens[i] = (i % 2 == 0) ? 'a' : 'b';
+    corpus data = {.token_ids = tokens, .token_count = sizeof tokens / sizeof tokens[0]};
 
-    corpus data;
-    memset(&data, 0, sizeof data);
-    data.text = text;
-    data.length = 128;
-    corpus_build_vocab(&data);
-
-    Model *model = model_create(data.vocab_size, 64, 4);
+    Model *model = model_create(BPE_BASE_VOCAB_SIZE, 64, 4);
     model->optimizer = OPTIMIZER_ADAM;
-    model_train_steps(model, &data, 1, 0.001f, 1, 2);
+    check(model_train_steps(model, &data, 1, 0.001f, 1, 2),
+          "BPE model trains with context 64");
 
     int finite_parameters = 1;
     for (int b = 0; b < 2; b++)
@@ -433,30 +439,32 @@ static void test_shakespeare_forward(void)
     {
         return;
     }
-    corpus_build_vocab(&corpus);
+    int trained = bpe_train(&corpus);
+    check(trained && corpus.bpe.merge_count == BPE_MAX_MERGES && corpus.token_count == 568210,
+          "Shakespeare BPE produces 568210 tokens and 512 IDs");
+    if (!trained)
+    {
+        free(corpus.text);
+        return;
+    }
 
     const int context = 8;
     const int hidden = 16;
     srand(1);
-    Model *model = model_create(corpus.vocab_size, context, hidden);
-    matrix *one_hot = matrix_create(1, model->x.cols);
+    Model *model = model_create(BPE_BASE_VOCAB_SIZE + corpus.bpe.merge_count, context, hidden);
+    matrix *input = matrix_create(context, model->E.cols);
     int input_ids[8];
     int target = -1;
     int losses_ok = 1;
-    int embed = model->E.cols;
-
     for (int n = 0; n < 3; n++)
     {
-        corpus_sample(&corpus, context, input_ids, &target);
-        for (int t = 0; t < context; t++)
+        if (!corpus_sample_tokens(&corpus, context, input_ids, &target))
         {
-            int id = input_ids[t];
-            for (int k = 0; k < embed; k++)
-            {
-                one_hot->data[t * embed + k] = model->E.data[id * embed + k];
-            }
+            losses_ok = 0;
+            break;
         }
-        float loss = model_forward_loss(model, one_hot, target);
+        model_embed_window(model, input_ids, input);
+        float loss = model_forward_loss(model, input, target);
         float sum = prob_sum(model);
         printf("shakespeare sample %d loss %.6f sum %.6f\n", n, loss, sum);
         if (!isfinite(loss) || loss < 2.0f || loss > 8.0f || fabsf(sum - 1.0f) > 1e-4f)
@@ -466,14 +474,76 @@ static void test_shakespeare_forward(void)
     }
     check(losses_ok, "shakespeare losses stay near ln(V) and probabilities sum to 1");
 
-    matrix_free(one_hot);
+    matrix_free(input);
     model_free(model);
+    free(corpus.token_ids);
     free(corpus.text);
+}
+
+static void check_checkpoint_rejected(const char *path, const char *description)
+{
+    Model *rejected = NULL;
+    corpus data = {0};
+    model_load(path, &rejected, &data);
+    check(rejected == NULL, description);
+    model_free(rejected);
+}
+
+static int overwrite_checkpoint(const char *path, long offset, int origin,
+                                 const void *bytes, size_t length)
+{
+    FILE *file = fopen(path, "r+b");
+    if (file == NULL)
+        return 0;
+    int ok = fseek(file, offset, origin) == 0 && fwrite(bytes, 1, length, file) == length;
+    return fclose(file) == 0 && ok;
+}
+
+static void test_invalid_checkpoints(const Model *model, const corpus *data, const char *path)
+{
+    int32_t invalid_ref = BPE_BASE_VOCAB_SIZE;
+    if (overwrite_checkpoint(path, 4 + 3 * sizeof(int32_t), SEEK_SET,
+                              &invalid_ref, sizeof invalid_ref))
+        check_checkpoint_rejected(path, "SLM5 rejects a merge referencing its own ID");
+    else
+        check(0, "write invalid SLM5 merge fixture");
+
+    float nonfinite = NAN;
+    if (model_save(model, data, path) &&
+        overwrite_checkpoint(path, -(long)sizeof nonfinite, SEEK_END, &nonfinite, sizeof nonfinite))
+        check_checkpoint_rejected(path, "SLM5 rejects nonfinite weights");
+    else
+        check(0, "write nonfinite SLM5 checkpoint fixture");
+
+    int32_t invalid_context = INT32_MAX;
+    if (overwrite_checkpoint(path, 4 + sizeof(int32_t), SEEK_SET,
+                              &invalid_context, sizeof invalid_context))
+        check_checkpoint_rejected(path, "SLM5 rejects overflowing context dimensions");
+    else
+        check(0, "write invalid SLM5 dimension fixture");
+
+    FILE *file = fopen(path, "wb");
+    if (file != NULL)
+    {
+        int32_t dims[] = {model->vocab_size, model->context, model->hidden};
+        int ok = fwrite("SLM5", 1, 4, file) == 4 && fwrite(dims, sizeof *dims, 3, file) == 3;
+        if (fclose(file) == 0 && ok)
+            check_checkpoint_rejected(path, "SLM5 rejects a truncated checkpoint");
+        else
+            check(0, "write truncated SLM5 fixture");
+    }
+    else
+        check(0, "open truncated SLM5 fixture");
+
+    if (overwrite_checkpoint(path, 0, SEEK_SET, "SLM4", 4))
+        check_checkpoint_rejected(path, "SLM4 is rejected and requires BPE retraining");
+    else
+        check(0, "write SLM4 fixture");
 }
 
 static void test_hello_overfit(void)
 {
-    const char *line = "Hello, hello\n";
+    char line[] = "Hello, hello\n";
     char text[13 * 8 + 1];
     text[0] = '\0';
     for (int i = 0; i < 8; i++)
@@ -481,69 +551,92 @@ static void test_hello_overfit(void)
         strcat(text, line);
     }
 
-    corpus hello;
-    memset(&hello, 0, sizeof hello);
-    hello.text = text;
-    hello.length = strlen(text);
-    corpus_build_vocab(&hello);
+    /* Learn rules on one line so BPE does not merge multiple training lines into one ID. */
+    corpus hello = {.text = line, .length = sizeof line - 1};
+    int prepared = bpe_train(&hello);
+    free(hello.token_ids);
+    hello.token_ids = NULL;
+    if (prepared)
+        prepared = bpe_encode(&hello.bpe, (const unsigned char *)text, strlen(text),
+                              &hello.token_ids, &hello.token_count);
+    check(prepared, "Hello corpus has a BPE tokenizer and training tokens");
+    if (!prepared)
+        return;
 
     srand(1);
     const int context = 6;
-    Model *model = model_create(hello.vocab_size, context, 32);
-    model_train_steps(model, &hello, 4000, 0.1f, 1000, 1);
+    Model *model = model_create(BPE_BASE_VOCAB_SIZE + hello.bpe.merge_count, context, 32);
+    check(model_train_steps(model, &hello, 4000, 0.1f, 1000, 1), "Hello trains on BPE windows");
 
     float mean = 0.0f;
     int input_ids[6];
     int target = 0;
-    matrix *input = matrix_create(1, model->x.cols);
+    matrix *input = matrix_create(context, model->E.cols);
     for (int n = 0; n < 20; n++)
     {
-        corpus_sample(&hello, context, input_ids, &target);
-        fill_from_embeddings(model, input_ids, input);
+        if (!corpus_sample_tokens(&hello, context, input_ids, &target))
+        {
+            mean = INFINITY;
+            break;
+        }
+        model_embed_window(model, input_ids, input);
         mean += model_forward_loss(model, input, target);
     }
     mean /= 20.0f;
     printf("hello mean loss %.6f\n", mean);
     check(mean < 0.05f, "Hello, hello loss is near zero");
 
-    printf("generate from Hell: ");
-    generate(model, &hello, "Hell", 8, 1.0f, true);
-    printf("\n");
-
-    const char *saved = "test_hello.bin";
-    check(model_save(model, &hello, (char *)saved) == 1, "hello model is saved");
+    const char *saved = "test_hello_slm5.bin";
+    int saved_ok = model_save(model, &hello, saved);
+    check(saved_ok, "hello model is saved as SLM5");
     Model *loaded = NULL;
-    corpus loaded_corpus;
-    model_load((char *)saved, &loaded, &loaded_corpus);
-    check(loaded != NULL, "saved hello model loads");
-    int same = loaded != NULL
-        && memcmp(loaded->E.data, model->E.data,
-                  (size_t)model->E.rows * (size_t)model->E.cols * sizeof(float)) == 0;
-    check(same, "loaded E matches the saved table");
-
-    FILE *old = fopen("test_old_mark.bin", "wb");
-    check(old != NULL, "old-format file is created");
-    if (old != NULL)
+    corpus loaded_corpus = {0};
+    if (saved_ok)
     {
-        fwrite("SLM1", 1, 4, old);
-        fclose(old);
+        model_load(saved, &loaded, &loaded_corpus);
+        check(loaded != NULL, "saved SLM5 hello model loads");
     }
-    Model *rejected = NULL;
-    corpus rejected_corpus;
-    model_load("test_old_mark.bin", &rejected, &rejected_corpus);
-    check(rejected == NULL, "a file without the embedding block is rejected");
+    if (loaded != NULL)
+    {
+        int *loaded_ids;
+        size_t loaded_count;
+        int encoded = bpe_encode(&loaded_corpus.bpe, (const unsigned char *)text, strlen(text),
+                                 &loaded_ids, &loaded_count);
+        check(encoded && loaded_count == hello.token_count &&
+              memcmp(loaded_ids, hello.token_ids, loaded_count * sizeof *loaded_ids) == 0,
+              "SLM5 preserves BPE encoding");
+        free(loaded_ids);
+
+        if (corpus_token_window_at(&hello, context, 0, input_ids, &target))
+        {
+            model_embed_window(model, input_ids, input);
+            model_forward(model, input);
+            model_embed_window(loaded, input_ids, input);
+            model_forward(loaded, input);
+            check(memcmp(loaded->probs.data, model->probs.data,
+                         (size_t)model->vocab_size * sizeof(float)) == 0,
+                  "SLM5 preserves next-token probabilities");
+        }
+        else
+            check(0, "Hello has a window for comparing SLM5 predictions");
+    }
+    if (saved_ok)
+    {
+        test_invalid_checkpoints(model, &hello, saved);
+        remove(saved);
+    }
 
     matrix_free(input);
     model_free(model);
     model_free(loaded);
-    remove(saved);
-    remove("test_old_mark.bin");
+    free(hello.token_ids);
 }
 
 int main(void)
 {
     test_create_and_forward();
     test_gradients();
+    test_repeated_bpe_gradient();
     test_batch_gradients();
     test_adam_update();
     test_context_64_adam_batch();

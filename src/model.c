@@ -2,6 +2,7 @@
 #include "activations.h"
 #include "matrices.h"
 #include "vocab.h"
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -9,8 +10,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 #define D 16
-#define MODEL_FILE_MARK "SLM4"
+#define MODEL_FILE_MARK "SLM5"
 #define MODEL_FILE_MARK_SIZE (sizeof(MODEL_FILE_MARK) - 1)
 
 static int write_matrix(FILE *file, const matrix *m)
@@ -22,7 +32,12 @@ static int write_matrix(FILE *file, const matrix *m)
 static int read_matrix(FILE *file, matrix *m)
 {
     size_t n = (size_t)m->rows * (size_t)m->cols;
-    return fread(m->data, sizeof *m->data, n, file) == n;
+    if (fread(m->data, sizeof *m->data, n, file) != n)
+        return 0;
+    for (size_t i = 0; i < n; i++)
+        if (!isfinite(m->data[i]))
+            return 0;
+    return 1;
 }
 
 static int write_attention(FILE *file, const attention_head *head)
@@ -188,18 +203,23 @@ static void attention_head_free(attention_head *head)
     matrix_release(&head->output);
 }
 
+static int valid_matrix_sizes(int vocab_size, int context_size, int hidden_size)
+{
+    uint64_t max_floats = SIZE_MAX / sizeof(float);
+    return vocab_size > 0 && context_size > 0 && hidden_size > 0 &&
+           (uint64_t)context_size * context_size <= INT_MAX &&
+           context_size <= INT_MAX / D &&
+           (uint64_t)context_size * context_size <= max_floats &&
+           (uint64_t)context_size * D * hidden_size <= max_floats &&
+           (uint64_t)hidden_size * vocab_size <= max_floats;
+}
+
 Model *model_create(int vocab_size, int context_size, int hidden_size)
 {
-    if (vocab_size <= 0 || context_size <= 0 || hidden_size <= 0)
+    if (!valid_matrix_sizes(vocab_size, context_size, hidden_size))
     {
         fprintf(stderr, "model_create: invalid dimensions V=%d C=%d H=%d\n",
                 vocab_size, context_size, hidden_size);
-        exit(EXIT_FAILURE);
-    }
-
-    if (context_size > 0 && vocab_size > (1 << 30) / context_size)
-    {
-        fprintf(stderr, "model_create: C * V overflows\n");
         exit(EXIT_FAILURE);
     }
 
@@ -359,9 +379,16 @@ void model_free(Model *model)
     free(model);
 }
 
-void model_forward(Model *model, matrix *one_hot_x)
+void model_embed_window(const Model *model, const int *ids, matrix *input)
 {
-    matrix sequence = {model->context, D, one_hot_x->data};
+    for (int t = 0; t < model->context; t++)
+        memcpy(input->data + (size_t)t * D, model->E.data + (size_t)ids[t] * D,
+               D * sizeof *input->data);
+}
+
+void model_forward(Model *model, matrix *input)
+{
+    matrix sequence = {model->context, D, input->data};
     matrix_copy(&model->input_sequence, &sequence);
     attention_forward(&model->attention1, &sequence, &model->attention1.output);
     attention_forward(&model->attention2, &model->attention1.output,
@@ -391,9 +418,9 @@ float model_loss(Model *model, int target_id)
    return -logf(model->probs.data[target_id]);
 }
 
-float model_forward_loss(Model *model, matrix *one_hot_x, int target_id)
+float model_forward_loss(Model *model, matrix *input, int target_id)
 {
-    model_forward(model, one_hot_x);
+    model_forward(model, input);
     return model_loss(model, target_id);
 }
 
@@ -523,87 +550,201 @@ void model_step(Model *model, float lr, int target_id, int *input_ids)
         model_compute_descent(model, lr, 1);
 }
 
-void model_train_steps(Model *model, corpus *corpus, int steps, float learning_rate, int log_every, int batch_size)
+int model_train_steps(Model *model, const corpus *data, int steps, float learning_rate,
+                      int log_every, int batch_size)
 {
     if (batch_size <= 0)
     {
         fprintf(stderr, "model_train_steps: batch_size must be positive\n");
-        return;
+        return 0;
+    }
+    if (model->vocab_size != BPE_BASE_VOCAB_SIZE + data->bpe.merge_count ||
+        data->token_ids == NULL || data->token_count <= (size_t)model->context)
+    {
+        fprintf(stderr, "model_train_steps: incompatible BPE vocabulary or context\n");
+        return 0;
     }
     if (log_every == 0) log_every = 1;
     int input_ids[model->context];
     int target_id;
-    float loss = 0.0f;
-    float mean = 0.0f;
-    matrix *input_vects = matrix_create(1, model->context * D);
+    double mean = 0.0;
+    matrix *input = matrix_create(model->context, D);
 
     for (int i = 0; i < steps; i++)
     {
         for (int w = 0; w < batch_size; w++)
         {
-            corpus_sample(corpus, model->context, input_ids, &target_id);
-
-            /* Concatenate each context character's embedding row into the input vector. */
-            for (int t = 0; t < model->context; t++)
+            if (!corpus_sample_tokens(data, model->context, input_ids, &target_id))
             {
-                int id = input_ids[t];
-                for (int k = 0; k < D; k++)
-                {
-                    input_vects->data[t * D + k] = model->E.data[id * D + k];
-                }
+                matrix_free(input);
+                return 0;
             }
-
-            loss = model_forward_loss(model, input_vects, target_id);
+            model_embed_window(model, input_ids, input);
+            float loss = model_forward_loss(model, input, target_id);
+            if (!isfinite(loss))
+            {
+                fprintf(stderr, "model_train_steps: NaN or infinite loss\n");
+                model_zero_batch_gradients(model);
+                matrix_free(input);
+                return 0;
+            }
 
             mean += loss;
             model_compute_step(model, target_id, input_ids);
-
-            if ((i + 1) % log_every == 0)
-            {
-                fprintf(stdout, "step %d: loss %f\n", i, mean / log_every);
-                if (!isfinite(mean))
-                {
-                    fprintf(stderr, "model_train_steps: NaN or infinite loss");
-                    break;
-                }
-                mean = 0.0f;
-            }
         }
         model_compute_descent(model, learning_rate, batch_size);
         model_zero_batch_gradients(model);
+        if ((i + 1) % log_every == 0)
+        {
+            fprintf(stdout, "step %d: loss %f\n", i + 1,
+                    mean / ((double)log_every * batch_size));
+            mean = 0.0f;
+        }
     }
 
-    matrix_free(input_vects);
+    matrix_free(input);
+    return 1;
 }
 
-int model_save(Model *model, corpus *corpus, char *path)
+static int valid_model_dims(const int32_t dims[3])
 {
+    return dims[0] >= BPE_BASE_VOCAB_SIZE && dims[0] <= BPE_MAX_VOCAB_SIZE &&
+           valid_matrix_sizes(dims[0], dims[1], dims[2]);
+}
 
-    if (path == NULL)
-    {
-        fprintf(stderr, "model_save: path not specified\n");
+static int checkpoint_size_matches(FILE *file, const int32_t dims[3])
+{
+    uint64_t v = dims[0], c = dims[1], h = dims[2];
+    uint64_t attention_weights = 2 * (4 * D * D + 6 * D);
+    uint64_t floats = v * D + attention_weights + c * D * h + h + h * v + v;
+    uint64_t expected = MODEL_FILE_MARK_SIZE + 3 * sizeof(int32_t) +
+                        (v - BPE_BASE_VOCAB_SIZE) * 2 * sizeof(int32_t) +
+                        floats * sizeof(float);
+#ifdef _WIN32
+    __int64 payload_start = _ftelli64(file);
+    if (payload_start < 0 || _fseeki64(file, 0, SEEK_END) != 0)
         return 0;
-    }
-
-    FILE *file = NULL;
-    if (fopen_s(&file, path, "wb") != 0 || file == NULL)
-    {
-        fprintf(stderr, "model_save: could not open %s\n", path);
+    __int64 length = _ftelli64(file);
+    return length >= 0 && (uint64_t)length == expected &&
+           _fseeki64(file, payload_start, SEEK_SET) == 0;
+#else
+    long payload_start = ftell(file);
+    if (payload_start < 0 || fseek(file, 0, SEEK_END) != 0)
         return 0;
-    }
+    long length = ftell(file);
+    return length >= 0 && (uint64_t)length == expected &&
+           fseek(file, payload_start, SEEK_SET) == 0;
+#endif
+}
 
+static size_t merge_length(const BpeTokenizer *bpe, int id, int32_t left, int32_t right)
+{
+    if (left < 0 || left >= id || right < 0 || right >= id)
+        return 0;
+    size_t left_length = bpe->token_lengths[left];
+    size_t right_length = bpe->token_lengths[right];
+    if (left_length == 0 || left_length > BPE_MAX_TOKEN_BYTES || right_length == 0 ||
+        right_length > BPE_MAX_TOKEN_BYTES - left_length)
+        return 0;
+    return left_length + right_length;
+}
+
+static int write_merges(FILE *file, const BpeTokenizer *bpe)
+{
+    for (int k = 0; k < bpe->merge_count; k++)
+    {
+        BpeMerge rule = bpe->merges[k];
+        int32_t pair[2] = {rule.left, rule.right};
+        if (fwrite(pair, sizeof *pair, 2, file) != 2)
+            return 0;
+    }
+    return 1;
+}
+
+static int read_merges(FILE *file, BpeTokenizer *bpe, int vocab_size)
+{
+    for (int id = 0; id < BPE_BASE_VOCAB_SIZE; id++)
+        bpe->token_lengths[id] = 1;
+
+    bpe->merge_count = vocab_size - BPE_BASE_VOCAB_SIZE;
+    for (int k = 0; k < bpe->merge_count; k++)
+    {
+        int32_t pair[2];
+        if (fread(pair, sizeof *pair, 2, file) != 2)
+            return 0;
+        int id = BPE_BASE_VOCAB_SIZE + k;
+        size_t length = merge_length(bpe, id, pair[0], pair[1]);
+        if (length == 0)
+            return 0;
+        for (int j = 0; j < k; j++)
+            if (bpe->merges[j].left == pair[0] && bpe->merges[j].right == pair[1])
+                return 0;
+        bpe->merges[k] = (BpeMerge){pair[0], pair[1]};
+        bpe->token_lengths[id] = length;
+    }
+    return 1;
+}
+
+static FILE *open_checkpoint_temp(const char *path)
+{
+#ifdef _WIN32
+    int fd = _open(path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+    if (fd < 0)
+        return NULL;
+    FILE *file = _fdopen(fd, "wb");
+    if (file == NULL)
+    {
+        _close(fd);
+        remove(path);
+    }
+    return file;
+#else
+    return fopen(path, "wbx");
+#endif
+}
+
+int model_save(const Model *model, const corpus *data, const char *path)
+{
     int32_t dims[3] = {
         (int32_t)model->vocab_size,
         (int32_t)model->context,
         (int32_t)model->hidden
     };
-    size_t e_n = (size_t)model->E.rows * (size_t)model->E.cols;
+    if (path == NULL || !valid_model_dims(dims) ||
+        data->bpe.merge_count != dims[0] - BPE_BASE_VOCAB_SIZE)
+    {
+        fprintf(stderr, "model_save: invalid path, dimensions or BPE vocabulary\n");
+        return 0;
+    }
 
-    /* SLM4 order: header, vocabulary, E, both attention blocks, MLP parameters. */
+    char suffix[32];
+#ifdef _WIN32
+    unsigned long process_id = GetCurrentProcessId();
+#else
+    unsigned long process_id = (unsigned long)getpid();
+#endif
+    snprintf(suffix, sizeof suffix, ".%lu.tmp", process_id);
+    size_t path_length = strlen(path);
+    size_t suffix_length = strlen(suffix) + 1;
+    char *temporary_path = malloc(path_length + suffix_length);
+    if (temporary_path == NULL)
+        return 0;
+    memcpy(temporary_path, path, path_length);
+    memcpy(temporary_path + path_length, suffix, suffix_length);
+
+    FILE *file = open_checkpoint_temp(temporary_path);
+    if (file == NULL)
+    {
+        fprintf(stderr, "model_save: could not create %s\n", temporary_path);
+        free(temporary_path);
+        return 0;
+    }
+
+    /* SLM5 order: header, BPE merges, E, attention blocks, MLP parameters. */
     int ok = fwrite(MODEL_FILE_MARK, 1, MODEL_FILE_MARK_SIZE, file) == MODEL_FILE_MARK_SIZE
-        && fwrite(dims, sizeof(int32_t), 3, file) == 3
-        && fwrite(corpus->chars, 1, (size_t)corpus->vocab_size, file) == (size_t)corpus->vocab_size
-        && fwrite(model->E.data, sizeof(float), e_n, file) == e_n
+        && fwrite(dims, sizeof *dims, 3, file) == 3
+        && write_merges(file, &data->bpe)
+        && write_matrix(file, &model->E)
         && write_attention(file, &model->attention1)
         && write_attention(file, &model->attention2)
         && write_matrix(file, &model->w1)
@@ -611,16 +752,26 @@ int model_save(Model *model, corpus *corpus, char *path)
         && write_matrix(file, &model->w2)
         && write_matrix(file, &model->b2);
 
+    if (fclose(file) != 0)
+        ok = 0;
+    if (ok)
+    {
+#ifdef _WIN32
+        ok = MoveFileExA(temporary_path, path, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+        ok = rename(temporary_path, path) == 0;
+#endif
+    }
     if (!ok)
     {
-        fprintf(stderr, "model_save: short write to %s\n", path);
+        fprintf(stderr, "model_save: could not write checkpoint %s\n", path);
+        remove(temporary_path);
     }
-
-    fclose(file);
+    free(temporary_path);
     return ok;
 }
 
-void model_load(char *path, Model **model, corpus *corpus)
+void model_load(const char *path, Model **model, corpus *data)
 {
     if (model == NULL)
     {
@@ -635,7 +786,7 @@ void model_load(char *path, Model **model, corpus *corpus)
         return;
     }
 
-    if (corpus == NULL)
+    if (data == NULL)
     {
         fprintf(stderr, "model_load: corpus not specified\n");
         return;
@@ -650,62 +801,53 @@ void model_load(char *path, Model **model, corpus *corpus)
     }
 
     char mark[MODEL_FILE_MARK_SIZE];
-    if (fread(mark, 1, MODEL_FILE_MARK_SIZE, file) != MODEL_FILE_MARK_SIZE ||
-        memcmp(mark, MODEL_FILE_MARK, MODEL_FILE_MARK_SIZE) != 0) {
-        fprintf(stderr, "model_load: bad mark\n");
+    size_t mark_length = fread(mark, 1, sizeof mark, file);
+    if (mark_length != sizeof mark || memcmp(mark, MODEL_FILE_MARK, sizeof mark) != 0)
+    {
+        if (mark_length == sizeof mark && memcmp(mark, "SLM4", sizeof mark) == 0)
+            fprintf(stderr, "model_load: SLM4 requiere reentrenar con BPE para crear un modelo SLM5\n");
+        else
+            fprintf(stderr, "model_load: bad mark\n");
         fclose(file);
         return;
     }
 
-    int32_t dims[3] = {0, 0, 0}; // {V, C, H}
-
-    if (fread(dims, sizeof(int32_t), 3, file) != 3
-        || dims[0] < 1 || dims[0] > 256
-        || dims[1] < 1 || dims[2] < 1) {
+    int32_t dims[3];
+    if (fread(dims, sizeof *dims, 3, file) != 3 || !valid_model_dims(dims) ||
+        !checkpoint_size_matches(file, dims))
+    {
         fprintf(stderr, "model_load: bad sizes\n");
         fclose(file);
         return;
     }
 
-    Model* new_model = model_create(dims[0], dims[1], dims[2]);
-
-    memset(corpus, 0, sizeof *corpus);
-    corpus->vocab_size = (int)dims[0];
-    for (int i = 0; i < 256; i++)
+    BpeTokenizer bpe = {0};
+    if (!read_merges(file, &bpe, dims[0]))
     {
-        corpus->stoi[i] = -1;
-    }
-
-    if (fread(corpus->chars, sizeof(char), (size_t)corpus->vocab_size, file) != (size_t)corpus->vocab_size) {
-        fprintf(stderr, "model_load: invalid chars set of loaded model\n");
+        fprintf(stderr, "model_load: invalid BPE merges\n");
         fclose(file);
-        model_free(new_model);
         return;
     }
 
-    for (int i = 0; i < corpus->vocab_size; i++)
-    {
-        corpus->stoi[corpus->chars[i]] = i;
-    }
-
-    size_t e_n = (size_t)new_model->E.rows * (size_t)new_model->E.cols;
-
-    int ok = fread(new_model->E.data, sizeof(float), e_n, file) == e_n
+    Model *new_model = model_create(dims[0], dims[1], dims[2]);
+    int ok = read_matrix(file, &new_model->E)
         && read_attention(file, &new_model->attention1)
         && read_attention(file, &new_model->attention2)
         && read_matrix(file, &new_model->w1)
         && read_matrix(file, &new_model->b1)
         && read_matrix(file, &new_model->w2)
-        && read_matrix(file, &new_model->b2);
+        && read_matrix(file, &new_model->b2)
+        && fgetc(file) == EOF && !ferror(file);
 
+    if (fclose(file) != 0)
+        ok = 0;
     if (!ok)
     {
         model_free(new_model);
         fprintf(stderr, "model_load: invalid data loaded from %s\n", path);
-        fclose(file);
         return;
     }
 
-    fclose(file);
+    *data = (corpus){.bpe = bpe};
     *model = new_model;
 }

@@ -387,6 +387,79 @@ static void test_sample_and_one_hot(void)
     matrix_free(out);
 }
 
+static void test_bpe_roundtrip(void)
+{
+    corpus c = {0};
+    char training[] = "abababa";
+    c.text = training;
+    c.length = sizeof training - 1;
+    int trained = bpe_train(&c);
+    check(trained, "BPE trains on abababa");
+    if (!trained)
+        return;
+
+    const unsigned char bytes[] = {'a', 'b', 'a', 'b', ' ', '\n', 0xc3, 0xa9, 0};
+    const int expected_ids[] = {257, ' ', '\n', 0xc3, 0xa9, 0};
+    int *ids;
+    size_t count;
+    int encoded = bpe_encode(&c.bpe, bytes, sizeof bytes, &ids, &count);
+    check(encoded && count == sizeof expected_ids / sizeof expected_ids[0] &&
+          memcmp(ids, expected_ids, sizeof expected_ids) == 0,
+          "BPE encode applies merge rules in training order");
+
+    unsigned char decoded[sizeof bytes];
+    size_t length = 0;
+    int decoded_all = encoded;
+    for (size_t i = 0; i < count; i++)
+    {
+        size_t written = bpe_decode_token(&c.bpe, ids[i], decoded + length,
+                                          sizeof decoded - length);
+        if (written == 0)
+        {
+            decoded_all = 0;
+            break;
+        }
+        length += written;
+    }
+    check(decoded_all && length == sizeof bytes && memcmp(decoded, bytes, length) == 0,
+          "BPE roundtrip preserves spaces, line feeds, UTF-8 and NUL");
+    check(bpe_decode_token(&c.bpe, 257, decoded, 3) == 0,
+          "BPE decode rejects a buffer smaller than the token");
+    check(bpe_decode_token(&c.bpe, 258, decoded, sizeof decoded) == 0,
+          "BPE decode rejects an unknown token ID");
+    free(ids);
+    free(c.token_ids);
+}
+
+static void test_token_windows(void)
+{
+    int tokens[] = {97, 256, 98, 99};
+    corpus c = {0};
+    c.token_ids = tokens;
+    c.token_count = sizeof tokens / sizeof tokens[0];
+
+    int input_ids[3];
+    int target;
+    check(corpus_token_window_at(&c, 2, 0, input_ids, &target) &&
+          input_ids[0] == 97 && input_ids[1] == 256 && target == 98,
+          "BPE first window keeps the merged token ID");
+    check(corpus_token_window_at(&c, 2, 1, input_ids, &target) &&
+          input_ids[0] == 256 && input_ids[1] == 98 && target == 99,
+          "BPE last window uses the final token as the target");
+    check(!corpus_token_window_at(&c, 2, 2, input_ids, &target),
+          "BPE rejects a start without room for a target");
+    check(corpus_sample_tokens(&c, 3, input_ids, &target) &&
+          input_ids[0] == 97 && input_ids[1] == 256 && input_ids[2] == 98 && target == 99,
+          "BPE sampling returns the only available window");
+    check(!corpus_sample_tokens(&c, 0, input_ids, &target) &&
+          !corpus_sample_tokens(&c, -1, input_ids, &target) &&
+          !corpus_sample_tokens(&c, 4, input_ids, &target) &&
+          !corpus_sample_tokens(&c, 5, input_ids, &target),
+          "BPE sampling rejects invalid context sizes");
+    check(!corpus_sample_tokens(&(corpus){0}, 1, input_ids, &target),
+          "BPE sampling rejects an empty token sequence");
+}
+
 int main(void)
 {
     test_build_sorted_vocab();
@@ -396,6 +469,8 @@ int main(void)
     test_corpus_load();
     test_shakespeare();
     test_sample_and_one_hot();
+    test_bpe_roundtrip();
+    test_token_windows();
 
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

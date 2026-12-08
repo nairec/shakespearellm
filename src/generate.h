@@ -2,4 +2,5 @@
 #include "vocab.h"
 #include <stdbool.h>
 
-void generate(Model* model, corpus* corpus, char* prompt, int n_chars, float temperature, bool greedy);
+void generate(Model *model, const corpus *data, const char *prompt, int n_tokens,
+              float temperature, bool greedy);

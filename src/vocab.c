@@ -1,6 +1,10 @@
 #include "vocab.h"
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+enum { BPE_PAIR_COUNT = BPE_MAX_VOCAB_SIZE * BPE_MAX_VOCAB_SIZE };
 
 /* Helper function for loading text file into corpus text */
 char* load_file(const char* path, size_t* len) {
@@ -47,6 +51,151 @@ void corpus_load(char *path, corpus *corpus)
     corpus->length = len;
 }
 
+static int copy_byte_ids(const unsigned char *bytes, size_t length, int **ids)
+{
+    *ids = NULL;
+    if (length == 0)
+        return 1;
+    if (length > SIZE_MAX / sizeof **ids)
+        return 0;
+
+    *ids = malloc(length * sizeof **ids);
+    if (*ids == NULL)
+        return 0;
+
+    for (size_t i = 0; i < length; i++)
+        (*ids)[i] = bytes[i];
+    return 1;
+}
+
+static size_t bpe_apply_merge(int *ids, size_t count, BpeMerge merge, int new_id)
+{
+    size_t written = 0;
+    for (size_t i = 0; i < count;)
+    {
+        if (i + 1 < count && ids[i] == merge.left && ids[i + 1] == merge.right)
+        {
+            ids[written++] = new_id;
+            i += 2;
+        }
+        else
+        {
+            ids[written++] = ids[i++];
+        }
+    }
+    return written;
+}
+
+static int bpe_merge_once(BpeTokenizer *bpe, int *ids, size_t *count,
+                          size_t *frequencies)
+{
+    memset(frequencies, 0, BPE_PAIR_COUNT * sizeof *frequencies);
+
+    size_t best_frequency = 0;
+    int best_pair = 0;
+    for (size_t i = 1; i < *count; i++)
+    {
+        int left = ids[i - 1];
+        int right = ids[i];
+        if (bpe->token_lengths[left] + bpe->token_lengths[right] > BPE_MAX_TOKEN_BYTES)
+            continue;
+
+        /* Pair indices sort by left ID, then right ID. */
+        int pair = left * BPE_MAX_VOCAB_SIZE + right;
+        size_t frequency = ++frequencies[pair];
+        if (frequency > best_frequency ||
+            (frequency == best_frequency && pair < best_pair))
+        {
+            best_frequency = frequency;
+            best_pair = pair;
+        }
+    }
+    if (best_frequency < 2)
+        return 0;
+
+    int left = best_pair / BPE_MAX_VOCAB_SIZE;
+    int right = best_pair % BPE_MAX_VOCAB_SIZE;
+    int new_id = BPE_BASE_VOCAB_SIZE + bpe->merge_count;
+    BpeMerge merge = {left, right};
+    bpe->merges[bpe->merge_count++] = merge;
+    bpe->token_lengths[new_id] = bpe->token_lengths[left] + bpe->token_lengths[right];
+    *count = bpe_apply_merge(ids, *count, merge, new_id);
+    return 1;
+}
+
+int bpe_train(corpus *data)
+{
+    size_t count = data->length;
+    int *ids;
+
+    if (!copy_byte_ids((const unsigned char *)data->text, count, &ids))
+        return 0;
+
+    BpeTokenizer bpe = {0};
+    for (int id = 0; id < BPE_BASE_VOCAB_SIZE; id++)
+        bpe.token_lengths[id] = 1;
+
+    if (count >= 3)
+    {
+        size_t *frequencies = malloc(BPE_PAIR_COUNT * sizeof *frequencies);
+        if (frequencies == NULL)
+        {
+            free(ids);
+            return 0;
+        }
+
+        while (bpe.merge_count < BPE_MAX_MERGES && count >= 3)
+        {
+            if (!bpe_merge_once(&bpe, ids, &count, frequencies))
+                break;
+        }
+        free(frequencies);
+    }
+
+    free(data->token_ids);
+    data->bpe = bpe;
+    data->token_ids = ids;
+    data->token_count = count;
+    return 1;
+}
+
+int bpe_encode(const BpeTokenizer *bpe, const unsigned char *bytes, size_t length,
+               int **ids, size_t *count)
+{
+    *count = 0;
+    if (!copy_byte_ids(bytes, length, ids))
+        return 0;
+
+    *count = length;
+    for (int k = 0; k < bpe->merge_count && *count >= 2; k++)
+        *count = bpe_apply_merge(*ids, *count, bpe->merges[k], BPE_BASE_VOCAB_SIZE + k);
+    return 1;
+}
+
+static unsigned char *bpe_expand_token(const BpeTokenizer *bpe, int id,
+                                       unsigned char *out)
+{
+    if (id < BPE_BASE_VOCAB_SIZE)
+    {
+        *out = (unsigned char)id;
+        return out + 1;
+    }
+
+    BpeMerge merge = bpe->merges[id - BPE_BASE_VOCAB_SIZE];
+    out = bpe_expand_token(bpe, merge.left, out);
+    return bpe_expand_token(bpe, merge.right, out);
+}
+
+size_t bpe_decode_token(const BpeTokenizer *bpe, int id, unsigned char *out,
+                        size_t capacity)
+{
+    if (id < 0 || id >= BPE_BASE_VOCAB_SIZE + bpe->merge_count ||
+        capacity < bpe->token_lengths[id])
+        return 0;
+
+    return (size_t)(bpe_expand_token(bpe, id, out) - out);
+}
+
 void corpus_build_vocab(corpus *corpus)
 {
     unsigned char seen[256] = {0};
@@ -75,10 +224,44 @@ unsigned char vocab_decode_char(corpus *corpus, int id)
     return corpus->chars[(size_t)id];
 }
 
+static size_t random_window_start(size_t windows)
+{
+    return (((size_t)rand() << 15) | (size_t)rand()) % windows;
+}
+
+static size_t token_window_count(const corpus *data, int context)
+{
+    if (context <= 0 || data->token_ids == NULL || (size_t)context >= data->token_count)
+        return 0;
+    return data->token_count - (size_t)context;
+}
+
+int corpus_token_window_at(const corpus *data, int context, size_t start,
+                           int *input_ids, int *target_id)
+{
+    if (start >= token_window_count(data, context))
+        return 0;
+
+    size_t width = (size_t)context;
+    memcpy(input_ids, data->token_ids + start, width * sizeof *input_ids);
+    *target_id = data->token_ids[start + width];
+    return 1;
+}
+
+int corpus_sample_tokens(const corpus *data, int context, int *input_ids, int *target_id)
+{
+    size_t windows = token_window_count(data, context);
+    if (windows == 0)
+        return 0;
+
+    return corpus_token_window_at(data, context, random_window_start(windows),
+                                  input_ids, target_id);
+}
+
 void corpus_sample(corpus *corpus, int context, int *input_ids, int *target_id)
 {
     size_t windows = corpus->length - (size_t)context;
-    size_t i_initial = (((size_t)rand() << 15) | (size_t)rand()) % windows;
+    size_t i_initial = random_window_start(windows);
 
     size_t j = 0;
     for (size_t i = i_initial; i <= (i_initial + context - 1); i++)
