@@ -11,8 +11,8 @@
 #include <io.h>
 #endif
 
-void generate(Model *model, const corpus *data, const char *prompt, int n_tokens,
-              float temperature, bool greedy)
+void generate_to_stream(Model *model, const corpus *data, const char *prompt,
+                        int n_tokens, float temperature, bool greedy, FILE *out)
 {
     if (model == NULL)
     {
@@ -27,6 +27,11 @@ void generate(Model *model, const corpus *data, const char *prompt, int n_tokens
     if (prompt == NULL)
     {
         fprintf(stderr, "generate: prompt is null\n");
+        return;
+    }
+    if (out == NULL)
+    {
+        fprintf(stderr, "generate: output stream is null\n");
         return;
     }
 
@@ -64,13 +69,31 @@ void generate(Model *model, const corpus *data, const char *prompt, int n_tokens
     matrix *logits_scaled = matrix_create(1, model->vocab_size);
 
 #ifdef _WIN32
-    fflush(stdout);
-    int stdout_mode = _setmode(_fileno(stdout), _O_BINARY);
+    int stdout_mode = -1;
+    if (out == stdout)
+    {
+        fflush(out);
+        stdout_mode = _setmode(_fileno(out), _O_BINARY);
+    }
 #endif
     for (int i = 0; i < n_tokens; i++)
     {
         model_embed_window(model, ids, input_vects);
-        model_forward(model, input_vects);
+        const float *next_token_probs;
+        const float *next_token_logits;
+        if (model->architecture == MODEL_ARCH_POSITIONAL)
+        {
+            model_forward_positions(model, input_vects);
+            size_t last_row = (context - 1) * (size_t)model->vocab_size;
+            next_token_probs = model->position_probs.data + last_row;
+            next_token_logits = model->position_logits.data + last_row;
+        }
+        else
+        {
+            model_forward(model, input_vects);
+            next_token_probs = model->probs.data;
+            next_token_logits = model->z2.data;
+        }
 
         // If greedy mode is activated, highest probability logit is taken as next character
         // If not, a random number is sampled and the logit with the highest accumulated probability is chosen
@@ -79,7 +102,7 @@ void generate(Model *model, const corpus *data, const char *prompt, int n_tokens
         {
             for (int id = 1; id < model->vocab_size; id++)
             {
-                if (model->probs.data[id] > model->probs.data[best])
+                if (next_token_probs[id] > next_token_probs[best])
                     best = id;
             }
         } else 
@@ -87,10 +110,12 @@ void generate(Model *model, const corpus *data, const char *prompt, int n_tokens
            
             if (temperature != 1.0f) // Skips activations scaling if temp == 1
             {
-                matrix_copy(logits_scaled, &model->z2);
+                memcpy(logits_scaled->data, next_token_logits,
+                       (size_t)model->vocab_size * sizeof *logits_scaled->data);
                 for (int id = 0; id < model->vocab_size; id++)
                     logits_scaled->data[id] /= temperature;
-                activations_softmax(logits_scaled, &model->probs);
+                activations_softmax(logits_scaled, logits_scaled);
+                next_token_probs = logits_scaled->data;
             }
 
 
@@ -99,7 +124,7 @@ void generate(Model *model, const corpus *data, const char *prompt, int n_tokens
             best = model->vocab_size - 1;
             for (int id = 0; id < model->vocab_size; id++)
             {
-                acc += model->probs.data[id];
+                acc += next_token_probs[id];
                 if (acc > r)
                 {
                     best = id;
@@ -110,7 +135,7 @@ void generate(Model *model, const corpus *data, const char *prompt, int n_tokens
 
         unsigned char bytes[BPE_MAX_TOKEN_BYTES];
         size_t length = bpe_decode_token(&data->bpe, best, bytes, sizeof bytes);
-        if (length == 0 || fwrite(bytes, 1, length, stdout) != length)
+        if (length == 0 || fwrite(bytes, 1, length, out) != length)
         {
             fprintf(stderr, "generate: could not write token %d\n", best);
             break;
@@ -119,12 +144,18 @@ void generate(Model *model, const corpus *data, const char *prompt, int n_tokens
         ids[context - 1] = best;
     }
 #ifdef _WIN32
-    if (stdout_mode != -1)
+    if (out == stdout && stdout_mode != -1)
     {
-        fflush(stdout);
-        _setmode(_fileno(stdout), stdout_mode);
+        fflush(out);
+        _setmode(_fileno(out), stdout_mode);
     }
 #endif
     matrix_free(input_vects);
     matrix_free(logits_scaled);
+}
+
+void generate(Model *model, const corpus *data, const char *prompt, int n_tokens,
+              float temperature, bool greedy)
+{
+    generate_to_stream(model, data, prompt, n_tokens, temperature, greedy, stdout);
 }

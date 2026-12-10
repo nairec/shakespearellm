@@ -487,6 +487,21 @@ static void test_token_windows(void)
           "the final five-token window predicts the fifth token");
     check(corpus_token_window_count(&five, 5) == 0,
           "a block with no token after the context has no valid windows");
+
+    int shifted_inputs[4];
+    int shifted_targets[4];
+    check(corpus_token_sequences_at(&five, 4, 0, shifted_inputs, shifted_targets) &&
+          shifted_inputs[0] == 10 && shifted_inputs[1] == 11 &&
+          shifted_inputs[2] == 12 && shifted_inputs[3] == 13 &&
+          shifted_targets[0] == 11 && shifted_targets[1] == 12 &&
+          shifted_targets[2] == 13 && shifted_targets[3] == 14,
+          "context four produces the expected one-token-shifted sequences");
+    check(!corpus_token_sequences_at(&five, 4, 1, shifted_inputs, shifted_targets),
+          "shifted sequences cannot extend beyond their block");
+    check(corpus_sample_token_sequences(&five, 4, shifted_inputs, shifted_targets) &&
+          shifted_inputs[0] == 10 && shifted_inputs[3] == 13 &&
+          shifted_targets[0] == 11 && shifted_targets[3] == 14,
+          "sampling returns the only available shifted sequence pair");
 }
 
 static void test_corpus_paragraph_split(void)

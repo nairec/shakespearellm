@@ -1,56 +1,43 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="600" viewBox="0 0 1200 600">
-<rect width="1200" height="600" fill="#ffffff"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="590" viewBox="0 0 1200 590" role="img" aria-labelledby="chart-title chart-desc">
+<title id="chart-title">Training progress comparison</title>
+<desc id="chart-desc">Training and last-position validation loss for two SLM5 runs and one SLM6 run over 40,000 optimizer steps. The panels share the same scale.</desc>
+<rect width="1200" height="590" fill="#ffffff"/>
 <style>text{font-family:Segoe UI,Arial,sans-serif;fill:#172033}.title{font-size:25px;font-weight:700}.subtitle{font-size:14px;fill:#536176}.panel{font-size:17px;font-weight:650}.axis{font-size:12px;fill:#536176}.legend{font-size:14px}.grid{stroke:#e6eaf0;stroke-width:1}.line{fill:none;stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round}</style>
 <text x="600" y="38" text-anchor="middle" class="title">Training progress comparison</text>
-<text x="600" y="62" text-anchor="middle" class="subtitle">Mean next-token loss by optimizer step | validation uses 512 windows</text>
-<text x="85" y="96" class="panel">Training loss</text>
-<line x1="85" y1="470.0" x2="550" y2="470.0" class="grid"/>
-<text x="75" y="474.0" text-anchor="end" class="axis">3.9</text>
-<line x1="85" y1="381.3" x2="550" y2="381.3" class="grid"/>
-<text x="75" y="385.3" text-anchor="end" class="axis">4.3</text>
-<line x1="85" y1="292.5" x2="550" y2="292.5" class="grid"/>
-<text x="75" y="296.5" text-anchor="end" class="axis">4.8</text>
-<line x1="85" y1="203.8" x2="550" y2="203.8" class="grid"/>
-<text x="75" y="207.8" text-anchor="end" class="axis">5.2</text>
-<line x1="85" y1="115.0" x2="550" y2="115.0" class="grid"/>
-<text x="75" y="119.0" text-anchor="end" class="axis">5.6</text>
-<line x1="85.0" y1="115" x2="85.0" y2="470" class="grid"/>
-<text x="85.0" y="491" text-anchor="middle" class="axis">0</text>
-<line x1="201.3" y1="115" x2="201.3" y2="470" class="grid"/>
-<text x="201.3" y="491" text-anchor="middle" class="axis">10</text>
-<line x1="317.5" y1="115" x2="317.5" y2="470" class="grid"/>
-<text x="317.5" y="491" text-anchor="middle" class="axis">20</text>
-<line x1="433.8" y1="115" x2="433.8" y2="470" class="grid"/>
-<text x="433.8" y="491" text-anchor="middle" class="axis">30</text>
-<line x1="550.0" y1="115" x2="550.0" y2="470" class="grid"/>
-<text x="550.0" y="491" text-anchor="middle" class="axis">40</text>
-<polyline points="96.6,136.2 108.3,161.9 119.9,171.3 131.5,222.3 143.1,252.2 154.8,276.0 166.4,292.1 178.0,314.9 189.6,353.0 201.3,369.3 212.9,382.1 224.5,389.9 236.1,394.2 247.8,398.7 259.4,406.2 271.0,409.0 282.6,414.8 294.3,420.3 305.9,418.9 317.5,422.7 329.1,422.1 340.8,430.4 352.4,428.0 364.0,427.9 375.6,434.0 387.3,433.1 398.9,434.6 410.5,434.2 422.1,436.8 433.8,444.0 445.4,445.0 457.0,445.9 468.6,443.5 480.3,450.4 491.9,443.3 503.5,449.1 515.1,451.2 526.8,454.2 538.4,453.4 550.0,451.5" stroke="#2563eb" class="line"/>
-<polyline points="96.6,137.2 108.3,157.7 119.9,166.9 131.5,215.6 143.1,269.5 154.8,304.0 166.4,326.9 178.0,342.6 189.6,361.4 201.3,368.1 212.9,382.4 224.5,388.8 236.1,393.2 247.8,399.6 259.4,402.1 271.0,407.1 282.6,408.4 294.3,412.5 305.9,420.5 317.5,418.5 329.1,423.2 340.8,425.6 352.4,425.5 364.0,429.4 375.6,433.9 387.3,433.7 398.9,435.5 410.5,435.0 422.1,432.7 433.8,441.1 445.4,441.4 457.0,447.2 468.6,443.2 480.3,443.5 491.9,448.8 503.5,450.3 515.1,458.4 526.8,449.5 538.4,455.2 550.0,452.0" stroke="#e11d48" class="line"/>
-<text x="317.5" y="525" text-anchor="middle" class="axis">Optimizer steps (thousands)</text>
-<text x="650" y="96" class="panel">Validation loss</text>
-<line x1="650" y1="470.0" x2="1115" y2="470.0" class="grid"/>
-<text x="640" y="474.0" text-anchor="end" class="axis">4.1</text>
-<line x1="650" y1="381.3" x2="1115" y2="381.3" class="grid"/>
-<text x="640" y="385.3" text-anchor="end" class="axis">4.5</text>
-<line x1="650" y1="292.5" x2="1115" y2="292.5" class="grid"/>
-<text x="640" y="296.5" text-anchor="end" class="axis">4.8</text>
-<line x1="650" y1="203.8" x2="1115" y2="203.8" class="grid"/>
-<text x="640" y="207.8" text-anchor="end" class="axis">5.2</text>
-<line x1="650" y1="115.0" x2="1115" y2="115.0" class="grid"/>
-<text x="640" y="119.0" text-anchor="end" class="axis">5.5</text>
-<line x1="650.0" y1="115" x2="650.0" y2="470" class="grid"/>
-<text x="650.0" y="491" text-anchor="middle" class="axis">0</text>
-<line x1="766.3" y1="115" x2="766.3" y2="470" class="grid"/>
-<text x="766.3" y="491" text-anchor="middle" class="axis">10</text>
-<line x1="882.5" y1="115" x2="882.5" y2="470" class="grid"/>
-<text x="882.5" y="491" text-anchor="middle" class="axis">20</text>
-<line x1="998.8" y1="115" x2="998.8" y2="470" class="grid"/>
-<text x="998.8" y="491" text-anchor="middle" class="axis">30</text>
-<line x1="1115.0" y1="115" x2="1115.0" y2="470" class="grid"/>
-<text x="1115.0" y="491" text-anchor="middle" class="axis">40</text>
-<polyline points="661.6,131.4 673.3,138.7 684.9,164.0 696.5,218.7 708.1,240.2 719.8,265.5 731.4,290.8 743.0,326.4 754.6,364.6 766.3,371.7 777.9,380.7 789.5,395.4 801.1,386.7 812.8,400.1 824.4,400.0 836.0,398.9 847.6,415.6 859.3,419.7 870.9,422.0 882.5,412.4 894.1,409.2 905.8,416.3 917.4,421.9 929.0,426.9 940.6,428.7 952.3,435.1 963.9,439.1 975.5,441.8 987.1,448.4 998.8,432.3 1010.4,448.6 1022.0,445.2 1033.6,446.5 1045.3,443.6 1056.9,440.5 1068.5,448.8 1080.1,441.0 1091.8,446.0 1103.4,451.9 1115.0,456.0" stroke="#2563eb" class="line"/>
-<polyline points="661.6,131.1 673.3,134.3 684.9,151.3 696.5,221.2 708.1,264.9 719.8,291.8 731.4,322.9 743.0,334.3 754.6,347.6 766.3,353.6 777.9,370.8 789.5,379.0 801.1,387.3 812.8,384.7 824.4,375.4 836.0,400.3 847.6,395.0 859.3,403.7 870.9,414.6 882.5,405.7 894.1,420.5 905.8,420.3 917.4,424.1 929.0,419.9 940.6,424.9 952.3,428.7 963.9,424.9 975.5,428.0 987.1,414.3 998.8,419.7 1010.4,426.2 1022.0,432.6 1033.6,436.0 1045.3,437.6 1056.9,433.3 1068.5,430.1 1080.1,417.8 1091.8,449.4 1103.4,442.4 1115.0,456.9" stroke="#e11d48" class="line"/>
-<text x="882.5" y="525" text-anchor="middle" class="axis">Optimizer steps (thousands)</text>
-<line x1="483" y1="88" x2="505" y2="88" stroke="#2563eb" class="line"/><text x="512" y="93" class="legend">tspre-1</text>
-<line x1="583" y1="88" x2="605" y2="88" stroke="#e11d48" class="line"/><text x="612" y="93" class="legend">tspre-2</text>
+<text x="600" y="63" text-anchor="middle" class="subtitle">Tiny Shakespeare | 64-token context | Loss measured in nats per target token</text>
+<line x1="366" y1="91" x2="391" y2="91" stroke="#2563eb" class="line" /><text x="400" y="96" class="legend">tspre-1 (SLM5)</text>
+<line x1="526" y1="91" x2="551" y2="91" stroke="#be185d" class="line" stroke-dasharray="6 4"/><text x="560" y="96" class="legend">tspre-2 (SLM5)</text>
+<line x1="686" y1="91" x2="711" y2="91" stroke="#047857" class="line" /><text x="720" y="96" class="legend">tspre-3 (SLM6)</text>
+<text x="85" y="132" class="panel">Training loss</text>
+<line x1="85" y1="470" x2="550" y2="470" class="grid"/><text x="75" y="474" text-anchor="end" class="axis">3.5</text>
+<line x1="85" y1="393.81" x2="550" y2="393.81" class="grid"/><text x="75" y="397.81" text-anchor="end" class="axis">4.0</text>
+<line x1="85" y1="317.619" x2="550" y2="317.619" class="grid"/><text x="75" y="321.619" text-anchor="end" class="axis">4.5</text>
+<line x1="85" y1="241.429" x2="550" y2="241.429" class="grid"/><text x="75" y="245.429" text-anchor="end" class="axis">5.0</text>
+<line x1="85" y1="165.238" x2="550" y2="165.238" class="grid"/><text x="75" y="169.238" text-anchor="end" class="axis">5.5</text>
+<line x1="85" y1="150" x2="85" y2="470" class="grid"/><text x="85" y="492" text-anchor="middle" class="axis">0</text>
+<line x1="201.25" y1="150" x2="201.25" y2="470" class="grid"/><text x="201.25" y="492" text-anchor="middle" class="axis">10</text>
+<line x1="317.5" y1="150" x2="317.5" y2="470" class="grid"/><text x="317.5" y="492" text-anchor="middle" class="axis">20</text>
+<line x1="433.75" y1="150" x2="433.75" y2="470" class="grid"/><text x="433.75" y="492" text-anchor="middle" class="axis">30</text>
+<line x1="550" y1="150" x2="550" y2="470" class="grid"/><text x="550" y="492" text-anchor="middle" class="axis">40</text>
+<polyline points="96.625,165.479 108.25,184.235 119.875,191.054 131.5,228.286 143.125,250.106 154.75,267.486 166.375,279.236 178,295.88 189.625,323.675 201.25,335.583 212.875,344.908 224.5,350.626 236.125,353.74 247.75,357 259.375,362.472 271,364.507 282.625,368.768 294.25,372.805 305.875,371.762 317.5,374.508 329.125,374.068 340.75,380.123 352.375,378.418 364,378.347 375.625,382.814 387.25,382.151 398.875,383.228 410.5,382.931 422.125,384.828 433.75,390.065 445.375,390.772 457,391.462 468.625,389.698 480.25,394.753 491.875,389.559 503.5,393.813 515.125,395.356 526.75,397.539 538.375,396.932 550,395.576" stroke="#2563eb" class="line" ><title>tspre-1 (train_loss)</title></polyline>
+<polyline points="96.625,166.228 108.25,181.186 119.875,187.903 131.5,223.429 143.125,262.754 154.75,287.949 166.375,304.651 178,316.109 189.625,329.825 201.25,334.713 212.875,345.125 224.5,349.797 236.125,353.021 247.75,357.712 259.375,359.524 271,363.175 282.625,364.128 294.25,367.103 305.875,372.934 317.5,371.481 329.125,374.894 340.75,376.666 352.375,376.556 364,379.411 375.625,382.699 387.25,382.567 398.875,383.885 410.5,383.543 422.125,381.82 433.75,387.939 445.375,388.18 457,392.393 468.625,389.504 480.25,389.745 491.875,393.595 503.5,394.698 515.125,400.599 526.75,394.091 538.375,398.264 550,395.911" stroke="#be185d" class="line" stroke-dasharray="6 4"><title>tspre-2 (train_loss)</title></polyline>
+<polyline points="96.625,320.378 108.25,411.486 119.875,419.418 131.5,422.869 143.125,425.661 154.75,426.802 166.375,427.12 178,429.325 189.625,429.958 201.25,429.912 212.875,430.407 224.5,430.888 236.125,431.956 247.75,432.693 259.375,433.359 271,433.331 282.625,433.996 294.25,433.849 305.875,433.508 317.5,434.379 329.125,434.956 340.75,435.228 352.375,435.028 364,435.947 375.625,435.949 387.25,436.001 398.875,435.328 410.5,436.467 422.125,437.076 433.75,437.246 445.375,437.027 457,437.958 468.625,436.811 480.25,437.065 491.875,437.696 503.5,438.314 515.125,438.281 526.75,438.376 538.375,438.544 550,438.162" stroke="#047857" class="line" ><title>tspre-3 (train_loss)</title></polyline>
+<text x="317.5" y="519" text-anchor="middle" class="axis">Optimizer steps (thousands)</text>
+<text x="650" y="132" class="panel">Validation loss (last position)</text>
+<line x1="650" y1="470" x2="1115" y2="470" class="grid"/><text x="640" y="474" text-anchor="end" class="axis">3.5</text>
+<line x1="650" y1="393.81" x2="1115" y2="393.81" class="grid"/><text x="640" y="397.81" text-anchor="end" class="axis">4.0</text>
+<line x1="650" y1="317.619" x2="1115" y2="317.619" class="grid"/><text x="640" y="321.619" text-anchor="end" class="axis">4.5</text>
+<line x1="650" y1="241.429" x2="1115" y2="241.429" class="grid"/><text x="640" y="245.429" text-anchor="end" class="axis">5.0</text>
+<line x1="650" y1="165.238" x2="1115" y2="165.238" class="grid"/><text x="640" y="169.238" text-anchor="end" class="axis">5.5</text>
+<line x1="650" y1="150" x2="650" y2="470" class="grid"/><text x="650" y="492" text-anchor="middle" class="axis">0</text>
+<line x1="766.25" y1="150" x2="766.25" y2="470" class="grid"/><text x="766.25" y="492" text-anchor="middle" class="axis">10</text>
+<line x1="882.5" y1="150" x2="882.5" y2="470" class="grid"/><text x="882.5" y="492" text-anchor="middle" class="axis">20</text>
+<line x1="998.75" y1="150" x2="998.75" y2="470" class="grid"/><text x="998.75" y="492" text-anchor="middle" class="axis">30</text>
+<line x1="1115" y1="150" x2="1115" y2="470" class="grid"/><text x="1115" y="492" text-anchor="middle" class="axis">40</text>
+<polyline points="661.625,175.086 673.25,179.467 684.875,194.666 696.5,227.58 708.125,240.504 719.75,255.696 731.375,270.889 743,292.265 754.625,315.241 766.25,319.486 777.875,324.913 789.5,333.733 801.125,328.495 812.75,336.56 824.375,336.481 836,335.851 847.625,345.885 859.25,348.338 870.875,349.697 882.5,343.931 894.125,342.052 905.75,346.306 917.375,349.684 929,352.644 940.625,353.735 952.25,357.611 963.875,360.003 975.5,361.599 987.125,365.6 998.75,355.917 1010.375,365.715 1022,363.651 1033.625,364.471 1045.25,362.699 1056.875,360.862 1068.5,365.837 1080.125,361.151 1091.75,364.158 1103.375,367.682 1115,370.139" stroke="#2563eb" class="line" ><title>tspre-1 (val_loss)</title></polyline>
+<polyline points="661.625,174.918 673.25,176.817 684.875,187.05 696.5,229.086 708.125,255.298 719.75,271.454 731.375,290.166 743,296.994 754.625,305.037 766.25,308.597 777.875,318.973 789.5,323.883 801.125,328.856 812.75,327.3 824.375,321.701 836,336.671 847.625,333.511 859.25,338.702 870.875,345.258 882.5,339.928 894.125,348.821 905.75,348.725 917.375,351.015 929,348.48 940.625,351.467 952.25,353.774 963.875,351.454 975.5,353.349 987.125,345.118 998.75,348.356 1010.375,352.24 1022,356.124 1033.625,358.169 1045.25,359.083 1056.875,356.547 1068.5,354.586 1080.125,347.207 1091.75,366.179 1103.375,362.005 1115,370.723" stroke="#be185d" class="line" stroke-dasharray="6 4"><title>tspre-2 (val_loss)</title></polyline>
+<polyline points="661.625,366.61 673.25,375.455 684.875,380.086 696.5,381.274 708.125,377.709 719.75,380.854 731.375,379.824 743,381.956 754.625,384.869 766.25,379.903 777.875,386.535 789.5,382.692 801.125,384.03 812.75,385.661 824.375,382.62 836,385.073 847.625,386.328 859.25,385.503 870.875,387.138 882.5,384.101 894.125,387.293 905.75,384.868 917.375,386.795 929,381.515 940.625,385.649 952.25,389.847 963.875,387.836 975.5,386.531 987.125,387.663 998.75,387.067 1010.375,385.5 1022,386.26 1033.625,385.748 1045.25,383.492 1056.875,380.47 1068.5,387.82 1080.125,386.617 1091.75,386.23 1103.375,385.122 1115,385.071" stroke="#047857" class="line" ><title>tspre-3 (val_loss)</title></polyline>
+<text x="882.5" y="519" text-anchor="middle" class="axis">Optimizer steps (thousands)</text>
+<text x="600" y="548" text-anchor="middle" class="subtitle">Training loss covers the last position in SLM5 and all positions in SLM6.</text>
+<text x="600" y="570" text-anchor="middle" class="subtitle">Validation uses the last position of the same 512 windows for all three models.</text>
 </svg>

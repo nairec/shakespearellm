@@ -70,6 +70,12 @@ size_t corpus_token_window_count(const corpus *data, int context);
 /* Copy the window at start. Return 0 if it does not fit. */
 int corpus_token_window_at(const corpus *data, int context, size_t start,
                            int *input_ids, int *target_id);
+/* Copy context inputs and their one-token-shifted targets from one block. */
+int corpus_token_sequences_at(const corpus *data, int context, size_t start,
+                              int *input_ids, int *target_ids);
+/* Sample a shifted input/target sequence pair from one block. */
+int corpus_sample_token_sequences(const corpus *data, int context,
+                                  int *input_ids, int *target_ids);
 void corpus_sample(corpus* corpus, int context, int* input_ids, int* target_id);
 void vocab_window_to_one_hot(corpus *corpus, int *input_ids, int context, matrix *out);
 

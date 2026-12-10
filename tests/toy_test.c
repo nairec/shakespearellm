@@ -87,21 +87,29 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
-    float mean_loss = 0.0f;
+    double mean_loss = 0.0;
     int input_ids[context];
-    int target_id;
+    int target_ids[context];
     matrix *input = matrix_create(context, model->E.cols);
     for (int sample = 0; sample < 20; sample++)
     {
-        if (!corpus_sample_tokens(&toy, context, input_ids, &target_id))
+        if (!corpus_sample_token_sequences(&toy, context, input_ids, target_ids))
         {
             mean_loss = INFINITY;
             break;
         }
         model_embed_window(model, input_ids, input);
-        mean_loss += model_forward_loss(model, input, target_id);
+        model_forward_positions(model, input);
+        float losses[context];
+        if (!model_position_losses(model, target_ids, losses))
+        {
+            mean_loss = INFINITY;
+            break;
+        }
+        for (int t = 0; t < context; t++)
+            mean_loss += losses[t];
     }
-    mean_loss /= 20.0f;
+    mean_loss /= 20.0 * context;
     printf("Pérdida media: %.6f (%s)\n", mean_loss,
            isfinite(mean_loss) ? "finita" : "no finita");
 

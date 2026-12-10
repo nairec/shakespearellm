@@ -56,6 +56,66 @@ static float prob_sum(const Model *model)
     return sum;
 }
 
+static size_t greedy_continuation(Model *model, const corpus *data, const char *prompt,
+                                  unsigned char *bytes, size_t capacity)
+{
+    int *prompt_ids = NULL;
+    size_t prompt_count = 0;
+    if (!bpe_encode(&data->bpe, (const unsigned char *)prompt, strlen(prompt),
+                    &prompt_ids, &prompt_count))
+        return 0;
+
+    size_t context = (size_t)model->context;
+    int ids[context];
+    size_t copy = prompt_count < context ? prompt_count : context;
+    size_t pad = context - copy;
+    for (size_t i = 0; i < pad; i++)
+        ids[i] = ' ';
+    if (copy > 0)
+        memcpy(ids + pad, prompt_ids + prompt_count - copy, copy * sizeof *ids);
+    free(prompt_ids);
+
+    matrix *input = matrix_create(model->context, model->E.cols);
+    model_embed_window(model, ids, input);
+    const float *probabilities;
+    if (model->architecture == MODEL_ARCH_POSITIONAL)
+    {
+        model_forward_positions(model, input);
+        probabilities = model->position_probs.data +
+            (context - 1) * (size_t)model->vocab_size;
+    }
+    else
+    {
+        model_forward(model, input);
+        probabilities = model->probs.data;
+    }
+
+    int best = 0;
+    for (int id = 1; id < model->vocab_size; id++)
+        if (probabilities[id] > probabilities[best])
+            best = id;
+    size_t length = bpe_decode_token(&data->bpe, best, bytes, capacity);
+    matrix_free(input);
+    return length;
+}
+
+static size_t capture_greedy_generation(Model *model, const corpus *data,
+                                        const char *prompt, unsigned char *bytes,
+                                        size_t capacity)
+{
+    const char *capture_path = "test_generate_output.tmp";
+    FILE *capture = fopen(capture_path, "w+b");
+    if (capture == NULL)
+        return 0;
+    generate_to_stream(model, data, prompt, 1, 1.0f, true, capture);
+    fflush(capture);
+    rewind(capture);
+    size_t length = fread(bytes, 1, capacity, capture);
+    fclose(capture);
+    remove(capture_path);
+    return length;
+}
+
 static void fill_ab_window(matrix *one_hot)
 {
     matrix_fill(one_hot, 0.0f);
@@ -88,6 +148,38 @@ static void test_create_and_forward(void)
     check(fabsf(sum - 1.0f) < 1e-5f, "toy probabilities sum to 1");
 
     matrix_free(one_hot);
+    model_free(model);
+}
+
+static void test_position_forward_is_causal(void)
+{
+    Model *model = model_create(5, 4, 4);
+    matrix *sequence = matrix_create(4, model->E.cols);
+    for (int i = 0; i < sequence->rows * sequence->cols; i++)
+        sequence->data[i] = (float)(i + 1) * 0.01f;
+    model_forward_positions(model, sequence);
+    float earlier[3 * 5];
+    memcpy(earlier, model->position_logits.data, sizeof earlier);
+
+    for (int d = 0; d < sequence->cols; d++)
+        sequence->data[3 * sequence->cols + d] += 10.0f;
+    model_forward_positions(model, sequence);
+    check(memcmp(earlier, model->position_logits.data, sizeof earlier) == 0,
+          "future tokens do not change logits at earlier positions");
+
+    int targets[] = {1, 2, 3, 4};
+    float losses[4];
+    check(model_position_losses(model, targets, losses) &&
+          isfinite(losses[0]) && isfinite(losses[3]),
+          "position-wise cross-entropy returns one finite loss per target");
+    for (int v = 0; v < model->vocab_size; v++)
+        model->position_logits.data[v] = 0.0f;
+    model->position_logits.data[targets[0]] = -1000.0f;
+    model->position_probs.data[targets[0]] = 0.0f;
+    check(model_position_losses(model, targets, losses) &&
+          isfinite(losses[0]) && fabsf(losses[0] - (1000.0f + logf(4.0f))) < 1e-3f,
+          "position-wise loss stays finite when softmax probability underflows to zero");
+    matrix_free(sequence);
     model_free(model);
 }
 
@@ -385,7 +477,8 @@ static void test_model_eval_loss_is_read_only(void)
     model->adam_step = 23;
 
     matrix *parameters[] = {
-        &model->E, &model->w1, &model->b1, &model->w2, &model->b2,
+        &model->E, &model->position_w, &model->position_b,
+        &model->w1, &model->b1, &model->w2, &model->b2,
         &model->attention1.Wq, &model->attention1.Wk, &model->attention1.Wv,
         &model->attention1.Wo, &model->attention1.bq, &model->attention1.bk,
         &model->attention1.bv, &model->attention1.bo, &model->attention1.norm_scale,
@@ -436,6 +529,25 @@ static void test_model_eval_loss_is_read_only(void)
     check(model_eval_loss(model, &data, 2, &limited_loss, &limited_count) &&
           limited_count == 2 && isfinite(limited_loss),
           "model_eval_loss can select a fixed number of windows");
+
+    double expected_last = 0.0;
+    double expected_all = 0.0;
+    matrix *input = matrix_create(2, model->E.cols);
+    for (size_t start = 0; start <= 2; start += 2)
+    {
+        model_embed_window(model, tokens + start, input);
+        model_forward_positions(model, input);
+        double first = -log(model->position_probs.data[tokens[start + 1]]);
+        double last = -log(model->position_probs.data[model->vocab_size + tokens[start + 2]]);
+        expected_last += last / 2.0;
+        expected_all += (first + last) / 4.0;
+    }
+    ModelEvalLoss result;
+    check(model_eval_losses(model, &data, 2, &result) && result.windows == 2 &&
+          fabs(result.last_position_loss - expected_last) < 1e-6 &&
+          fabs(result.all_positions_loss - expected_all) < 1e-6,
+          "validation reports last-position and all-position loss on the same sampled windows");
+    matrix_free(input);
     model_free(model);
 }
 
@@ -467,6 +579,69 @@ static void test_context_64_adam_batch(void)
     check(model->adam_step == 1, "context-64 batch performs one Adam update");
     check(finite_parameters, "context-64 forward and backward stay finite");
 
+    model_free(model);
+}
+
+static void test_position_training(void)
+{
+    int tokens[] = {'a', 'b', 'a', 'b', 'a', 'b', 'a', 'b'};
+    corpus data = {.token_ids = tokens, .token_count = sizeof tokens / sizeof tokens[0]};
+    Model *model = model_create(BPE_BASE_VOCAB_SIZE, 2, 4);
+
+    int input_ids[2];
+    int target_ids[2];
+    float losses[2];
+    matrix *input = matrix_create(2, model->E.cols);
+    srand(37);
+    int sampled = corpus_sample_token_sequences(&data, 2, input_ids, target_ids);
+    int loss_ok = 0;
+    if (sampled)
+    {
+        model_embed_window(model, input_ids, input);
+        model_forward_positions(model, input);
+        loss_ok = model_position_losses(model, target_ids, losses);
+    }
+    double expected_mean = loss_ok ? ((double)losses[0] + losses[1]) / 2.0 : INFINITY;
+    const size_t checked_weight = 0;
+    const float epsilon = 1e-2f;
+    float projection_before = model->position_w.data[0];
+    float embedding_before = model->E.data[(size_t)'a' * model->E.cols];
+    model->position_w.data[checked_weight] = projection_before + epsilon;
+    model_forward_positions(model, input);
+    model_position_losses(model, target_ids, losses);
+    double plus_loss = ((double)losses[0] + losses[1]) / 2.0;
+    model->position_w.data[checked_weight] = projection_before - epsilon;
+    model_forward_positions(model, input);
+    model_position_losses(model, target_ids, losses);
+    double minus_loss = ((double)losses[0] + losses[1]) / 2.0;
+    model->position_w.data[checked_weight] = projection_before;
+    double numeric_gradient = (plus_loss - minus_loss) / (2.0 * epsilon);
+
+    double training_mean = 0.0;
+    srand(37);
+    int trained = model_train_steps(model, &data, 1, 0.01f, 1, 1, &training_mean);
+    check(trained && fabs(training_mean - expected_mean) < 1e-5,
+          "one-window training loss averages all shifted target positions");
+    double update_gradient = (projection_before - model->position_w.data[checked_weight]) / 0.01;
+    check(trained && fabs(numeric_gradient) > 1e-5 &&
+          fabs(update_gradient - numeric_gradient) < 1e-2 * fabs(numeric_gradient),
+          "shared-projection gradient matches finite differences across positions");
+    check(trained && model->position_w.data[0] != projection_before &&
+          model->E.data[(size_t)'a' * model->E.cols] != embedding_before,
+          "all-position gradients update the shared projection and token embeddings");
+
+    model->optimizer = OPTIMIZER_ADAM;
+    double initial_eval = 0.0;
+    double final_eval = 0.0;
+    size_t windows = 0;
+    model_eval_loss(model, &data, 0, &initial_eval, &windows);
+    check(model_train_steps(model, &data, 1000, 0.02f, 1000, 4, NULL),
+          "training accepts a repeated alternating sequence");
+    check(model_eval_loss(model, &data, 0, &final_eval, &windows) &&
+          isfinite(initial_eval) && final_eval < initial_eval * 0.5,
+          "training learns the repeated alternating sequence at every position");
+
+    matrix_free(input);
     model_free(model);
 }
 
@@ -570,36 +745,36 @@ static void test_invalid_checkpoints(const Model *model, const corpus *data, con
     int32_t invalid_ref = BPE_BASE_VOCAB_SIZE;
     if (overwrite_checkpoint(path, 4 + 3 * sizeof(int32_t), SEEK_SET,
                               &invalid_ref, sizeof invalid_ref))
-        check_checkpoint_rejected(path, "SLM5 rejects a merge referencing its own ID");
+        check_checkpoint_rejected(path, "SLM6 rejects a merge referencing its own ID");
     else
-        check(0, "write invalid SLM5 merge fixture");
+        check(0, "write invalid SLM6 merge fixture");
 
     float nonfinite = NAN;
     if (model_save(model, data, path) &&
         overwrite_checkpoint(path, -(long)sizeof nonfinite, SEEK_END, &nonfinite, sizeof nonfinite))
-        check_checkpoint_rejected(path, "SLM5 rejects nonfinite weights");
+        check_checkpoint_rejected(path, "SLM6 rejects nonfinite weights");
     else
-        check(0, "write nonfinite SLM5 checkpoint fixture");
+        check(0, "write nonfinite SLM6 checkpoint fixture");
 
     int32_t invalid_context = INT32_MAX;
     if (overwrite_checkpoint(path, 4 + sizeof(int32_t), SEEK_SET,
                               &invalid_context, sizeof invalid_context))
-        check_checkpoint_rejected(path, "SLM5 rejects overflowing context dimensions");
+        check_checkpoint_rejected(path, "SLM6 rejects overflowing context dimensions");
     else
-        check(0, "write invalid SLM5 dimension fixture");
+        check(0, "write invalid SLM6 dimension fixture");
 
     FILE *file = fopen(path, "wb");
     if (file != NULL)
     {
         int32_t dims[] = {model->vocab_size, model->context, model->hidden};
-        int ok = fwrite("SLM5", 1, 4, file) == 4 && fwrite(dims, sizeof *dims, 3, file) == 3;
+        int ok = fwrite("SLM6", 1, 4, file) == 4 && fwrite(dims, sizeof *dims, 3, file) == 3;
         if (fclose(file) == 0 && ok)
-            check_checkpoint_rejected(path, "SLM5 rejects a truncated checkpoint");
+            check_checkpoint_rejected(path, "SLM6 rejects a truncated checkpoint");
         else
-            check(0, "write truncated SLM5 fixture");
+            check(0, "write truncated SLM6 fixture");
     }
     else
-        check(0, "open truncated SLM5 fixture");
+        check(0, "open truncated SLM6 fixture");
 
     if (overwrite_checkpoint(path, 0, SEEK_SET, "SLM4", 4))
         check_checkpoint_rejected(path, "SLM4 is rejected and requires BPE retraining");
@@ -634,33 +809,42 @@ static void test_hello_overfit(void)
     Model *model = model_create(BPE_BASE_VOCAB_SIZE + hello.bpe.merge_count, context, 32);
     check(model_train_steps(model, &hello, 4000, 0.1f, 1000, 1, NULL), "Hello trains on BPE windows");
 
-    float mean = 0.0f;
+    double mean = 0.0;
     int input_ids[6];
-    int target = 0;
+    int target_ids[6];
     matrix *input = matrix_create(context, model->E.cols);
     for (int n = 0; n < 20; n++)
     {
-        if (!corpus_sample_tokens(&hello, context, input_ids, &target))
+        if (!corpus_sample_token_sequences(&hello, context, input_ids, target_ids))
         {
             mean = INFINITY;
             break;
         }
         model_embed_window(model, input_ids, input);
-        mean += model_forward_loss(model, input, target);
+        model_forward_positions(model, input);
+        float losses[6];
+        if (!model_position_losses(model, target_ids, losses))
+        {
+            mean = INFINITY;
+            break;
+        }
+        for (int t = 0; t < context; t++)
+            mean += losses[t];
     }
-    mean /= 20.0f;
+    mean /= 20.0 * context;
     printf("hello mean loss %.6f\n", mean);
     check(mean < 0.05f, "Hello, hello loss is near zero");
 
-    const char *saved = "test_hello_slm5.bin";
+    const char *saved = "test_hello_slm6.bin";
     int saved_ok = model_save(model, &hello, saved);
-    check(saved_ok, "hello model is saved as SLM5");
+    check(saved_ok, "hello model is saved as SLM6");
     Model *loaded = NULL;
     corpus loaded_corpus = {0};
     if (saved_ok)
     {
         model_load(saved, &loaded, &loaded_corpus);
-        check(loaded != NULL, "saved SLM5 hello model loads");
+        check(loaded != NULL && loaded->architecture == MODEL_ARCH_POSITIONAL,
+              "saved SLM6 hello model loads with the positional architecture");
     }
     if (loaded != NULL)
     {
@@ -670,22 +854,86 @@ static void test_hello_overfit(void)
                                  &loaded_ids, &loaded_count);
         check(encoded && loaded_count == hello.token_count &&
               memcmp(loaded_ids, hello.token_ids, loaded_count * sizeof *loaded_ids) == 0,
-              "SLM5 preserves BPE encoding");
+              "SLM6 preserves BPE encoding");
         free(loaded_ids);
 
-        if (corpus_token_window_at(&hello, context, 0, input_ids, &target))
+        if (corpus_token_sequences_at(&hello, context, 0, input_ids, target_ids))
         {
             model_embed_window(model, input_ids, input);
-            model_forward(model, input);
+            model_forward_positions(model, input);
+            size_t probability_count = (size_t)context * (size_t)model->vocab_size;
+            float *saved_probabilities = malloc(probability_count * sizeof *saved_probabilities);
+            if (saved_probabilities != NULL)
+                memcpy(saved_probabilities, model->position_probs.data,
+                       probability_count * sizeof *saved_probabilities);
             model_embed_window(loaded, input_ids, input);
-            model_forward(loaded, input);
-            check(memcmp(loaded->probs.data, model->probs.data,
-                         (size_t)model->vocab_size * sizeof(float)) == 0,
-                  "SLM5 preserves next-token probabilities");
+            model_forward_positions(loaded, input);
+            check(saved_probabilities != NULL &&
+                  memcmp(loaded->position_probs.data, saved_probabilities,
+                         probability_count * sizeof *saved_probabilities) == 0,
+                  "SLM6 preserves positional predictions after save and load");
+            free(saved_probabilities);
+
+            unsigned char expected_token[BPE_MAX_TOKEN_BYTES];
+            unsigned char generated_token[BPE_MAX_TOKEN_BYTES];
+            size_t expected_length = greedy_continuation(loaded, &loaded_corpus, "Hello",
+                                                         expected_token, sizeof expected_token);
+            size_t generated_length = capture_greedy_generation(loaded, &loaded_corpus,
+                "Hello", generated_token, sizeof generated_token);
+            check(expected_length > 0 && generated_length == expected_length &&
+                  memcmp(generated_token, expected_token, expected_length) == 0,
+                  "generate continues a prompt with the final SLM6 position");
         }
         else
-            check(0, "Hello has a window for comparing SLM5 predictions");
+            check(0, "Hello has a window for comparing SLM6 predictions");
     }
+
+    const char *legacy_path = "test_hello_slm5.bin";
+    Model *legacy = model_create(BPE_BASE_VOCAB_SIZE + hello.bpe.merge_count, context, 32);
+    legacy->architecture = MODEL_ARCH_LEGACY_FLAT;
+    int legacy_saved = model_save(legacy, &hello, legacy_path);
+    Model *legacy_loaded = NULL;
+    corpus legacy_data = {0};
+    if (legacy_saved)
+        model_load(legacy_path, &legacy_loaded, &legacy_data);
+    check(legacy_loaded != NULL && legacy_loaded->architecture == MODEL_ARCH_LEGACY_FLAT,
+          "SLM5 loads with its legacy classifier architecture");
+    if (legacy_loaded != NULL)
+    {
+        model_embed_window(legacy, input_ids, input);
+        model_forward(legacy, input);
+        float expected_probs[BPE_BASE_VOCAB_SIZE + BPE_MAX_MERGES];
+        memcpy(expected_probs, legacy->probs.data,
+               (size_t)legacy->vocab_size * sizeof *expected_probs);
+        model_embed_window(legacy_loaded, input_ids, input);
+        model_forward(legacy_loaded, input);
+        check(memcmp(legacy_loaded->probs.data, expected_probs,
+                     (size_t)legacy->vocab_size * sizeof *expected_probs) == 0,
+              "SLM5 retains legacy next-token predictions after load");
+        unsigned char expected_token[BPE_MAX_TOKEN_BYTES];
+        unsigned char generated_token[BPE_MAX_TOKEN_BYTES];
+        size_t expected_length = greedy_continuation(legacy_loaded, &legacy_data, "Hello",
+                                                     expected_token, sizeof expected_token);
+        size_t generated_length = capture_greedy_generation(legacy_loaded, &legacy_data,
+            "Hello", generated_token, sizeof generated_token);
+        check(expected_length > 0 && generated_length == expected_length &&
+              memcmp(generated_token, expected_token, expected_length) == 0,
+              "generate continues a prompt with an existing SLM5 checkpoint");
+        double legacy_loss = 0.0;
+        size_t legacy_windows = 0;
+        check(model_eval_loss(legacy_loaded, &hello, 2, &legacy_loss, &legacy_windows) &&
+              legacy_windows == 2 && isfinite(legacy_loss),
+              "SLM5 evaluation uses the legacy next-token objective");
+        ModelEvalLoss result;
+        check(model_eval_losses(legacy_loaded, &hello, 2, &result) &&
+              result.windows == legacy_windows && result.last_position_loss == legacy_loss &&
+              isnan(result.all_positions_loss),
+              "SLM5 validation preserves legacy loss and has no all-position metric");
+    }
+    if (legacy_saved)
+        remove(legacy_path);
+    model_free(legacy);
+    model_free(legacy_loaded);
     if (saved_ok)
     {
         test_invalid_checkpoints(model, &hello, saved);
@@ -701,12 +949,14 @@ static void test_hello_overfit(void)
 int main(void)
 {
     test_create_and_forward();
+    test_position_forward_is_causal();
     test_gradients();
     test_repeated_bpe_gradient();
     test_batch_gradients();
     test_model_eval_loss_is_read_only();
     test_adam_update();
     test_context_64_adam_batch();
+    test_position_training();
     test_shakespeare_forward();
     test_hello_overfit();
 

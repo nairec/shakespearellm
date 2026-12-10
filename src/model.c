@@ -20,8 +20,9 @@
 #endif
 
 #define D 16
-#define MODEL_FILE_MARK "SLM5"
-#define MODEL_FILE_MARK_SIZE (sizeof(MODEL_FILE_MARK) - 1)
+#define MODEL_FILE_MARK_LEGACY "SLM5"
+#define MODEL_FILE_MARK_POSITIONAL "SLM6"
+#define MODEL_FILE_MARK_SIZE 4
 
 static int write_matrix(FILE *file, const matrix *m)
 {
@@ -87,7 +88,7 @@ static void matrix_accumulate(matrix *sum, const matrix *value)
 }
 
 static void update_parameter(matrix *p, const matrix *g, matrix *m, matrix *v,
-                             float lr, int batch_size,
+                             float lr, size_t batch_size,
                              unsigned long long step, optimizer_kind opt)
 {
     const size_t count = (size_t)p->rows * (size_t)p->cols;
@@ -210,6 +211,7 @@ static int valid_matrix_sizes(int vocab_size, int context_size, int hidden_size)
            (uint64_t)context_size * context_size <= INT_MAX &&
            context_size <= INT_MAX / D &&
            (uint64_t)context_size * context_size <= max_floats &&
+           (uint64_t)context_size * vocab_size <= max_floats &&
            (uint64_t)context_size * D * hidden_size <= max_floats &&
            (uint64_t)hidden_size * vocab_size <= max_floats;
 }
@@ -235,6 +237,7 @@ Model *model_create(int vocab_size, int context_size, int hidden_size)
     model->context = context_size;
     model->hidden = hidden_size;
     model->optimizer = OPTIMIZER_SGD;
+    model->architecture = MODEL_ARCH_POSITIONAL;
     model->adam_step = 0;
 
     attention_head_create(&model->attention1, context_size);
@@ -294,6 +297,14 @@ Model *model_create(int vocab_size, int context_size, int hidden_size)
     matrix_own(&model->z2, 1, vocab_size);
     matrix_own(&model->dz2, 1, vocab_size);
     matrix_own(&model->probs, 1, vocab_size);
+    matrix_own(&model->position_w, D, vocab_size);
+    matrix_own(&model->position_dw, D, vocab_size);
+    matrix_own(&model->position_b, 1, vocab_size);
+    matrix_own(&model->position_db, 1, vocab_size);
+    matrix_own(&model->position_logits, context_size, vocab_size);
+    matrix_own(&model->position_probs, context_size, vocab_size);
+    own_moment_pair(&model->mPositionW, &model->vPositionW, D, vocab_size);
+    own_moment_pair(&model->mPositionB, &model->vPositionB, 1, vocab_size);
 
     matrix_own(&model->h_transposed, hidden_size, 1);
     matrix_own(&model->w1_transposed, hidden_size, input);
@@ -308,6 +319,10 @@ Model *model_create(int vocab_size, int context_size, int hidden_size)
     matrix_fill(&model->db2, 0.0f);
     matrix_rand_uniform(&model->w1, -0.1f, 0.1f);
     matrix_rand_uniform(&model->w2, -0.1f, 0.1f);
+    matrix_rand_uniform(&model->position_w, -0.1f, 0.1f);
+    matrix_fill(&model->position_b, 0.0f);
+    matrix_fill(&model->position_dw, 0.0f);
+    matrix_fill(&model->position_db, 0.0f);
 
     printf("entrada %d\n", input);
     printf("W1 (%d, %d)\n", model->w1.rows, model->w1.cols);
@@ -343,6 +358,8 @@ void model_free(Model *model)
     matrix_release(&model->step_dE);
     matrix *moments[] = {
         &model->mE, &model->vE, &model->mw2, &model->vw2,
+        &model->mPositionW, &model->vPositionW,
+        &model->mPositionB, &model->vPositionB,
         &model->mw1, &model->vw1, &model->mb1, &model->vb1,
         &model->mb2, &model->vb2,
         &model->mWq1, &model->vWq1, &model->mWk1, &model->vWk1,
@@ -372,6 +389,12 @@ void model_free(Model *model)
     matrix_release(&model->z2);
     matrix_release(&model->dz2);
     matrix_release(&model->probs);
+    matrix_release(&model->position_w);
+    matrix_release(&model->position_dw);
+    matrix_release(&model->position_b);
+    matrix_release(&model->position_db);
+    matrix_release(&model->position_logits);
+    matrix_release(&model->position_probs);
     matrix_release(&model->h_transposed);
     matrix_release(&model->w1_transposed);
     matrix_release(&model->w2_transposed);
@@ -413,6 +436,72 @@ void model_forward(Model *model, matrix *input)
     activations_softmax(&model->z2, &model->probs);
 }
 
+void model_forward_positions(Model *model, const matrix *input_sequence)
+{
+    if (input_sequence->rows != model->context || input_sequence->cols != D)
+    {
+        fprintf(stderr, "model_forward_positions: input must have shape (C, D)\n");
+        exit(EXIT_FAILURE);
+    }
+
+    memcpy(model->input_sequence.data, input_sequence->data,
+           (size_t)model->context * D * sizeof *model->input_sequence.data);
+    attention_forward(&model->attention1, &model->input_sequence, &model->attention1.output);
+    attention_forward(&model->attention2, &model->attention1.output,
+                      &model->attention2.output);
+
+    for (int t = 0; t < model->context; t++)
+    {
+        for (int v = 0; v < model->vocab_size; v++)
+        {
+            float logit = model->position_b.data[v];
+            for (int d = 0; d < D; d++)
+                logit += model->attention2.output.data[(size_t)t * D + d] *
+                         model->position_w.data[(size_t)d * model->vocab_size + v];
+            model->position_logits.data[(size_t)t * model->vocab_size + v] = logit;
+        }
+        matrix logits = {1, model->vocab_size,
+                         model->position_logits.data + (size_t)t * model->vocab_size};
+        matrix probabilities = {1, model->vocab_size,
+                                model->position_probs.data + (size_t)t * model->vocab_size};
+        activations_softmax(&logits, &probabilities);
+    }
+}
+
+int model_position_losses(const Model *model, const int *target_ids, float *losses)
+{
+    if (target_ids == NULL || losses == NULL)
+        return 0;
+    for (int t = 0; t < model->context; t++)
+    {
+        int target = target_ids[t];
+        if (target < 0 || target >= model->vocab_size)
+            return 0;
+
+        size_t row = (size_t)t * model->vocab_size;
+        float max_logit = -INFINITY;
+        for (int v = 0; v < model->vocab_size; v++)
+        {
+            float logit = model->position_logits.data[row + v];
+            if (!isfinite(logit))
+                return 0;
+            if (logit > max_logit)
+                max_logit = logit;
+        }
+
+        double exp_sum = 0.0;
+        for (int v = 0; v < model->vocab_size; v++)
+            exp_sum += exp((double)model->position_logits.data[row + v] - max_logit);
+        double loss = log(exp_sum) + max_logit - model->position_logits.data[row + target];
+        if (!isfinite(loss) || loss < 0.0)
+            return 0;
+        losses[t] = (float)loss;
+        if (!isfinite(losses[t]))
+            return 0;
+    }
+    return 1;
+}
+
 float model_loss(Model *model, int target_id)
 {
    return -logf(model->probs.data[target_id]);
@@ -422,6 +511,118 @@ float model_forward_loss(Model *model, matrix *input, int target_id)
 {
     model_forward(model, input);
     return model_loss(model, target_id);
+}
+
+static void model_zero_position_gradients(Model *model)
+{
+    matrix_fill(&model->position_dw, 0.0f);
+    matrix_fill(&model->position_db, 0.0f);
+    matrix_fill(&model->dE, 0.0f);
+    attention_zero_gradients(&model->attention1);
+    attention_zero_gradients(&model->attention2);
+}
+
+static int model_accumulate_position_gradients(Model *model, const matrix *input,
+                                               const int *input_ids,
+                                               const int *target_ids, double *loss_sum)
+{
+    float losses[model->context];
+    model_forward_positions(model, input);
+    if (!model_position_losses(model, target_ids, losses))
+        return 0;
+
+    matrix_fill(&model->dinput_sequence, 0.0f);
+    for (int t = 0; t < model->context; t++)
+    {
+        size_t row = (size_t)t * model->vocab_size;
+        for (int v = 0; v < model->vocab_size; v++)
+        {
+            float dz = model->position_probs.data[row + v];
+            if (v == target_ids[t])
+                dz -= 1.0f;
+            model->position_db.data[v] += dz;
+            for (int d = 0; d < D; d++)
+            {
+                model->position_dw.data[(size_t)d * model->vocab_size + v] +=
+                    model->attention2.output.data[(size_t)t * D + d] * dz;
+                model->dinput_sequence.data[(size_t)t * D + d] +=
+                    model->position_w.data[(size_t)d * model->vocab_size + v] * dz;
+            }
+        }
+        *loss_sum += losses[t];
+    }
+
+    attention_backward(&model->attention2, &model->attention1.output,
+                       &model->dinput_sequence, &model->dx_sequence);
+    attention_backward(&model->attention1, &model->input_sequence,
+                       &model->dx_sequence, &model->dinput_sequence);
+    for (int t = 0; t < model->context; t++)
+    {
+        int id = input_ids[t];
+        for (int d = 0; d < D; d++)
+            model->dE.data[(size_t)id * D + d] +=
+                model->dinput_sequence.data[(size_t)t * D + d];
+    }
+    return 1;
+}
+
+static void model_apply_position_descent(Model *model, float learning_rate,
+                                         size_t target_count)
+{
+    size_t divisor = target_count;
+    if (model->optimizer == OPTIMIZER_ADAM)
+        model->adam_step++;
+    unsigned long long step = model->adam_step;
+    update_parameter(&model->position_w, &model->position_dw,
+                     &model->mPositionW, &model->vPositionW,
+                     learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->position_b, &model->position_db,
+                     &model->mPositionB, &model->vPositionB,
+                     learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->E, &model->dE, &model->mE, &model->vE,
+                     learning_rate, divisor, step, model->optimizer);
+
+    update_parameter(&model->attention1.Wq, &model->attention1.dWq,
+                     &model->mWq1, &model->vWq1, learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->attention1.Wk, &model->attention1.dWk,
+                     &model->mWk1, &model->vWk1, learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->attention1.Wv, &model->attention1.dWv,
+                     &model->mWv1, &model->vWv1, learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->attention1.Wo, &model->attention1.dWo,
+                     &model->mWo1, &model->vWo1, learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->attention1.bq, &model->attention1.dbq,
+                     &model->mbq1, &model->vbq1, learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->attention1.bk, &model->attention1.dbk,
+                     &model->mbk1, &model->vbk1, learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->attention1.bv, &model->attention1.dbv,
+                     &model->mbv1, &model->vbv1, learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->attention1.bo, &model->attention1.dbo,
+                     &model->mbo1, &model->vbo1, learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->attention1.norm_scale, &model->attention1.dnorm_scale,
+                     &model->mnorm_scale1, &model->vnorm_scale1, learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->attention1.norm_bias, &model->attention1.dnorm_bias,
+                     &model->mnorm_bias1, &model->vnorm_bias1, learning_rate, divisor, step, model->optimizer);
+
+    update_parameter(&model->attention2.Wq, &model->attention2.dWq,
+                     &model->mWq2, &model->vWq2, learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->attention2.Wk, &model->attention2.dWk,
+                     &model->mWk2, &model->vWk2, learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->attention2.Wv, &model->attention2.dWv,
+                     &model->mWv2, &model->vWv2, learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->attention2.Wo, &model->attention2.dWo,
+                     &model->mWo2, &model->vWo2, learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->attention2.bq, &model->attention2.dbq,
+                     &model->mbq2, &model->vbq2, learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->attention2.bk, &model->attention2.dbk,
+                     &model->mbk2, &model->vbk2, learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->attention2.bv, &model->attention2.dbv,
+                     &model->mbv2, &model->vbv2, learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->attention2.bo, &model->attention2.dbo,
+                     &model->mbo2, &model->vbo2, learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->attention2.norm_scale, &model->attention2.dnorm_scale,
+                     &model->mnorm_scale2, &model->vnorm_scale2, learning_rate, divisor, step, model->optimizer);
+    update_parameter(&model->attention2.norm_bias, &model->attention2.dnorm_bias,
+                     &model->mnorm_bias2, &model->vnorm_bias2, learning_rate, divisor, step, model->optimizer);
 }
 
 void model_compute_step(Model *model, int target_id, int* input_ids)
@@ -550,16 +751,15 @@ void model_step(Model *model, float lr, int target_id, int *input_ids)
         model_compute_descent(model, lr, 1);
 }
 
-int model_eval_loss(Model *model, const corpus *data, size_t max_windows,
-                    double *mean_loss, size_t *windows_evaluated)
+int model_eval_losses(Model *model, const corpus *data, size_t max_windows,
+                      ModelEvalLoss *result)
 {
-    if (mean_loss == NULL || windows_evaluated == NULL)
+    if (result == NULL)
     {
-        fprintf(stderr, "model_eval_loss: output values must not be null\n");
+        fprintf(stderr, "model_eval_losses: result must not be null\n");
         return 0;
     }
-    *mean_loss = 0.0;
-    *windows_evaluated = 0;
+    *result = (ModelEvalLoss){.all_positions_loss = NAN};
 
     if (model == NULL || data == NULL ||
         model->vocab_size != BPE_BASE_VOCAB_SIZE + data->bpe.merge_count ||
@@ -579,25 +779,36 @@ int model_eval_loss(Model *model, const corpus *data, size_t max_windows,
     size_t count = max_windows == 0 || max_windows > available
         ? available : max_windows;
     int input_ids[model->context];
-    int target_id;
+    int target_ids[model->context];
+    int legacy_target_id;
     matrix *input = matrix_create(model->context, D);
     double loss_sum = 0.0;
+    double last_position_sum = 0.0;
 
     for (size_t i = 0; i < count; i++)
     {
         size_t start = count == 1 ? 0 :
             (size_t)(((long double)i * (long double)(available - 1)) /
                      (long double)(count - 1));
-        if (!corpus_token_window_at(data, model->context, start, input_ids, &target_id))
+        int read_ok = model->architecture == MODEL_ARCH_POSITIONAL
+            ? corpus_token_sequences_at(data, model->context, start, input_ids, target_ids)
+            : corpus_token_window_at(data, model->context, start,
+                                     input_ids, &legacy_target_id);
+        if (!read_ok)
         {
             fprintf(stderr, "model_eval_loss: could not read token window\n");
             matrix_free(input);
             return 0;
         }
-        int valid_ids = target_id >= 0 && target_id < model->vocab_size;
+        int valid_ids = 1;
         for (int t = 0; t < model->context; t++)
-            if (input_ids[t] < 0 || input_ids[t] >= model->vocab_size)
+            if (input_ids[t] < 0 || input_ids[t] >= model->vocab_size ||
+                (model->architecture == MODEL_ARCH_POSITIONAL &&
+                 (target_ids[t] < 0 || target_ids[t] >= model->vocab_size)))
                 valid_ids = 0;
+        if (model->architecture == MODEL_ARCH_LEGACY_FLAT &&
+            (legacy_target_id < 0 || legacy_target_id >= model->vocab_size))
+            valid_ids = 0;
         if (!valid_ids)
         {
             fprintf(stderr, "model_eval_loss: token ID is outside the model vocabulary\n");
@@ -606,20 +817,50 @@ int model_eval_loss(Model *model, const corpus *data, size_t max_windows,
         }
 
         model_embed_window(model, input_ids, input);
-        float loss = model_forward_loss(model, input, target_id);
-        if (!isfinite(loss))
+        if (model->architecture == MODEL_ARCH_LEGACY_FLAT)
+        {
+            float loss = model_forward_loss(model, input, legacy_target_id);
+            if (!isfinite(loss))
+            {
+                fprintf(stderr, "model_eval_loss: NaN or infinite loss\n");
+                matrix_free(input);
+                return 0;
+            }
+            last_position_sum += loss;
+            continue;
+        }
+        model_forward_positions(model, input);
+        float losses[model->context];
+        if (!model_position_losses(model, target_ids, losses))
         {
             fprintf(stderr, "model_eval_loss: NaN or infinite loss\n");
             matrix_free(input);
             return 0;
         }
-        loss_sum += loss;
+        for (int t = 0; t < model->context; t++)
+            loss_sum += losses[t];
+        last_position_sum += losses[model->context - 1];
     }
 
     matrix_free(input);
-    *mean_loss = loss_sum / (double)count;
-    *windows_evaluated = count;
+    result->last_position_loss = last_position_sum / (double)count;
+    if (model->architecture == MODEL_ARCH_POSITIONAL)
+        result->all_positions_loss = loss_sum / ((double)count * model->context);
+    result->windows = count;
     return 1;
+}
+
+int model_eval_loss(Model *model, const corpus *data, size_t max_windows,
+                    double *mean_loss, size_t *windows_evaluated)
+{
+    if (mean_loss == NULL || windows_evaluated == NULL)
+        return 0;
+    ModelEvalLoss result;
+    int ok = model_eval_losses(model, data, max_windows, &result);
+    *mean_loss = ok && model->architecture == MODEL_ARCH_POSITIONAL
+        ? result.all_positions_loss : result.last_position_loss;
+    *windows_evaluated = result.windows;
+    return ok;
 }
 
 int model_train_steps(Model *model, const corpus *data, int steps, float learning_rate,
@@ -640,40 +881,72 @@ int model_train_steps(Model *model, const corpus *data, int steps, float learnin
     }
     if (log_every == 0) log_every = 1;
     int input_ids[model->context];
-    int target_id;
+    int target_ids[model->context];
     double interval_loss = 0.0;
     double total_loss = 0.0;
     size_t interval_targets = 0;
     size_t total_targets = 0;
     matrix *input = matrix_create(model->context, D);
+    int positional = model->architecture == MODEL_ARCH_POSITIONAL;
+    size_t targets_per_window = positional ? (size_t)model->context : 1;
+    if (positional)
+        model_zero_position_gradients(model);
+    else
+        model_zero_batch_gradients(model);
 
     for (int i = 0; i < steps; i++)
     {
         for (int w = 0; w < batch_size; w++)
         {
-            if (!corpus_sample_tokens(data, model->context, input_ids, &target_id))
+            if (!corpus_sample_token_sequences(data, model->context,
+                                               input_ids, target_ids))
             {
-                matrix_free(input);
-                return 0;
+                goto fail;
+            }
+            int valid_ids = 1;
+            for (int t = 0; t < model->context; t++)
+                if (input_ids[t] < 0 || input_ids[t] >= model->vocab_size ||
+                    target_ids[t] < 0 || target_ids[t] >= model->vocab_size)
+                    valid_ids = 0;
+            if (!valid_ids)
+            {
+                fprintf(stderr, "model_train_steps: token ID is outside the model vocabulary\n");
+                goto fail;
             }
             model_embed_window(model, input_ids, input);
-            float loss = model_forward_loss(model, input, target_id);
-            if (!isfinite(loss))
+            double window_loss = 0.0;
+            if (positional)
             {
-                fprintf(stderr, "model_train_steps: NaN or infinite loss\n");
-                model_zero_batch_gradients(model);
-                matrix_free(input);
-                return 0;
+                if (!model_accumulate_position_gradients(model, input, input_ids, target_ids,
+                                                         &window_loss))
+                    goto invalid_loss;
             }
+            else
+            {
+                int target = target_ids[model->context - 1];
+                window_loss = model_forward_loss(model, input, target);
+                if (isfinite(window_loss))
+                    model_compute_step(model, target, input_ids);
+            }
+            if (!isfinite(window_loss))
+                goto invalid_loss;
 
-            interval_loss += loss;
-            total_loss += loss;
-            interval_targets++;
-            total_targets++;
-            model_compute_step(model, target_id, input_ids);
+            interval_loss += window_loss;
+            total_loss += window_loss;
+            interval_targets += targets_per_window;
+            total_targets += targets_per_window;
         }
-        model_compute_descent(model, learning_rate, batch_size);
-        model_zero_batch_gradients(model);
+        if (positional)
+        {
+            model_apply_position_descent(model, learning_rate,
+                                         (size_t)batch_size * targets_per_window);
+            model_zero_position_gradients(model);
+        }
+        else
+        {
+            model_compute_descent(model, learning_rate, batch_size);
+            model_zero_batch_gradients(model);
+        }
         if ((i + 1) % log_every == 0)
         {
             fprintf(stdout, "step %d: training loss %f\n", i + 1,
@@ -687,6 +960,16 @@ int model_train_steps(Model *model, const corpus *data, int steps, float learnin
     if (mean_loss != NULL && total_targets > 0)
         *mean_loss = total_loss / (double)total_targets;
     return 1;
+
+invalid_loss:
+    fprintf(stderr, "model_train_steps: NaN or infinite loss\n");
+fail:
+    if (positional)
+        model_zero_position_gradients(model);
+    else
+        model_zero_batch_gradients(model);
+    matrix_free(input);
+    return 0;
 }
 
 static int valid_model_dims(const int32_t dims[3])
@@ -695,11 +978,15 @@ static int valid_model_dims(const int32_t dims[3])
            valid_matrix_sizes(dims[0], dims[1], dims[2]);
 }
 
-static int checkpoint_size_matches(FILE *file, const int32_t dims[3])
+static int checkpoint_size_matches(FILE *file, const int32_t dims[3],
+                                   model_architecture architecture)
 {
     uint64_t v = dims[0], c = dims[1], h = dims[2];
     uint64_t attention_weights = 2 * (4 * D * D + 6 * D);
-    uint64_t floats = v * D + attention_weights + c * D * h + h + h * v + v;
+    uint64_t model_weights = architecture == MODEL_ARCH_POSITIONAL
+        ? D * v + v
+        : c * D * h + h + h * v + v;
+    uint64_t floats = v * D + attention_weights + model_weights;
     uint64_t expected = MODEL_FILE_MARK_SIZE + 3 * sizeof(int32_t) +
                         (v - BPE_BASE_VOCAB_SIZE) * 2 * sizeof(int32_t) +
                         floats * sizeof(float);
@@ -823,17 +1110,31 @@ int model_save(const Model *model, const corpus *data, const char *path)
         return 0;
     }
 
-    /* SLM5 order: header, BPE merges, E, attention blocks, MLP parameters. */
-    int ok = fwrite(MODEL_FILE_MARK, 1, MODEL_FILE_MARK_SIZE, file) == MODEL_FILE_MARK_SIZE
+    if (model->architecture != MODEL_ARCH_POSITIONAL &&
+        model->architecture != MODEL_ARCH_LEGACY_FLAT)
+    {
+        fclose(file);
+        remove(temporary_path);
+        free(temporary_path);
+        fprintf(stderr, "model_save: unknown model architecture\n");
+        return 0;
+    }
+
+    const char *mark = model->architecture == MODEL_ARCH_POSITIONAL
+        ? MODEL_FILE_MARK_POSITIONAL : MODEL_FILE_MARK_LEGACY;
+    /* SLM6 stores the shared position projection; SLM5 keeps its flattened MLP. */
+    int ok = fwrite(mark, 1, MODEL_FILE_MARK_SIZE, file) == MODEL_FILE_MARK_SIZE
         && fwrite(dims, sizeof *dims, 3, file) == 3
         && write_merges(file, &data->bpe)
         && write_matrix(file, &model->E)
         && write_attention(file, &model->attention1)
-        && write_attention(file, &model->attention2)
-        && write_matrix(file, &model->w1)
-        && write_matrix(file, &model->b1)
-        && write_matrix(file, &model->w2)
-        && write_matrix(file, &model->b2);
+        && write_attention(file, &model->attention2);
+    if (ok && model->architecture == MODEL_ARCH_POSITIONAL)
+        ok = write_matrix(file, &model->position_w) &&
+             write_matrix(file, &model->position_b);
+    else if (ok)
+        ok = write_matrix(file, &model->w1) && write_matrix(file, &model->b1) &&
+             write_matrix(file, &model->w2) && write_matrix(file, &model->b2);
 
     if (fclose(file) != 0)
         ok = 0;
@@ -885,10 +1186,17 @@ void model_load(const char *path, Model **model, corpus *data)
 
     char mark[MODEL_FILE_MARK_SIZE];
     size_t mark_length = fread(mark, 1, sizeof mark, file);
-    if (mark_length != sizeof mark || memcmp(mark, MODEL_FILE_MARK, sizeof mark) != 0)
+    model_architecture architecture;
+    if (mark_length == sizeof mark &&
+        memcmp(mark, MODEL_FILE_MARK_POSITIONAL, sizeof mark) == 0)
+        architecture = MODEL_ARCH_POSITIONAL;
+    else if (mark_length == sizeof mark &&
+             memcmp(mark, MODEL_FILE_MARK_LEGACY, sizeof mark) == 0)
+        architecture = MODEL_ARCH_LEGACY_FLAT;
+    else
     {
         if (mark_length == sizeof mark && memcmp(mark, "SLM4", sizeof mark) == 0)
-            fprintf(stderr, "model_load: SLM4 requiere reentrenar con BPE para crear un modelo SLM5\n");
+            fprintf(stderr, "model_load: SLM4 requires BPE retraining to create a compatible checkpoint\n");
         else
             fprintf(stderr, "model_load: bad mark\n");
         fclose(file);
@@ -897,7 +1205,7 @@ void model_load(const char *path, Model **model, corpus *data)
 
     int32_t dims[3];
     if (fread(dims, sizeof *dims, 3, file) != 3 || !valid_model_dims(dims) ||
-        !checkpoint_size_matches(file, dims))
+        !checkpoint_size_matches(file, dims, architecture))
     {
         fprintf(stderr, "model_load: bad sizes\n");
         fclose(file);
@@ -913,14 +1221,17 @@ void model_load(const char *path, Model **model, corpus *data)
     }
 
     Model *new_model = model_create(dims[0], dims[1], dims[2]);
+    new_model->architecture = architecture;
     int ok = read_matrix(file, &new_model->E)
         && read_attention(file, &new_model->attention1)
-        && read_attention(file, &new_model->attention2)
-        && read_matrix(file, &new_model->w1)
-        && read_matrix(file, &new_model->b1)
-        && read_matrix(file, &new_model->w2)
-        && read_matrix(file, &new_model->b2)
-        && fgetc(file) == EOF && !ferror(file);
+        && read_attention(file, &new_model->attention2);
+    if (ok && architecture == MODEL_ARCH_POSITIONAL)
+        ok = read_matrix(file, &new_model->position_w) &&
+             read_matrix(file, &new_model->position_b);
+    else if (ok)
+        ok = read_matrix(file, &new_model->w1) && read_matrix(file, &new_model->b1) &&
+             read_matrix(file, &new_model->w2) && read_matrix(file, &new_model->b2);
+    ok = ok && fgetc(file) == EOF && !ferror(file);
 
     if (fclose(file) != 0)
         ok = 0;

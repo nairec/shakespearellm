@@ -6,19 +6,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifdef _WIN32
 #include <direct.h>
+#include <windows.h>
 #else
 #include <sys/stat.h>
 #endif
 
 enum {
     DEFAULT_CONTEXT = 64,
-    HIDDEN_SIZE = 128,
+    DEFAULT_LEGACY_HIDDEN = 128,
     BATCH_SIZE = 16,
     DEFAULT_STEPS = 10000,
     CHECKPOINT_INTERVAL = 1000,
     GENERATION_LENGTH = 200,
+    COMPARISON_LENGTH = 60,
     VALIDATION_WINDOWS = 512
 };
 
@@ -31,8 +34,9 @@ static const float default_learning_rate = 0.001f;
 
 typedef struct {
     const char *model_name;
+    model_architecture architecture;
+    int legacy_hidden;
     int context;
-    int hidden_size;
     int batch_size;
     int steps;
     int checkpoint_interval;
@@ -67,6 +71,7 @@ static int parse_train_options(int argc, char **argv, train_options *options)
     {
         const char *flag = argv[i];
         int is_name = strcmp(flag, "-n") == 0;
+        int is_architecture = strcmp(flag, "-a") == 0;
         int *field = NULL;
         if (strcmp(flag, "-c") == 0)
             field = &options->context;
@@ -74,11 +79,11 @@ static int parse_train_options(int argc, char **argv, train_options *options)
             field = &options->batch_size;
         else if (strcmp(flag, "-s") == 0)
             field = &options->steps;
-        else if (strcmp(flag, "-H") == 0)
-            field = &options->hidden_size;
         else if (strcmp(flag, "-i") == 0)
             field = &options->checkpoint_interval;
-        else if (!is_name && strcmp(flag, "-l") != 0)
+        else if (strcmp(flag, "-H") == 0)
+            field = &options->legacy_hidden;
+        else if (!is_name && !is_architecture && strcmp(flag, "-l") != 0)
         {
             fprintf(stderr, "Unknown option: %s\n", flag);
             return 0;
@@ -100,6 +105,16 @@ static int parse_train_options(int argc, char **argv, train_options *options)
             if (valid)
                 options->model_name = value;
         }
+        else if (is_architecture)
+        {
+            valid = 1;
+            if (strcmp(value, "slm5") == 0)
+                options->architecture = MODEL_ARCH_LEGACY_FLAT;
+            else if (strcmp(value, "slm6") == 0)
+                options->architecture = MODEL_ARCH_POSITIONAL;
+            else
+                valid = 0;
+        }
         else if (field != NULL)
             valid = parse_positive_int(value, field);
         else
@@ -110,7 +125,27 @@ static int parse_train_options(int argc, char **argv, train_options *options)
             return 0;
         }
     }
+    if (options->legacy_hidden != 0 && options->architecture != MODEL_ARCH_LEGACY_FLAT)
+    {
+        fprintf(stderr, "-H requires -a slm5.\n");
+        return 0;
+    }
     return 1;
+}
+
+static double monotonic_seconds(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER ticks, frequency;
+    if (!QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&ticks))
+        return -1.0;
+    return (double)ticks.QuadPart / (double)frequency.QuadPart;
+#else
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return -1.0;
+    return (double)now.tv_sec + now.tv_nsec / 1000000000.0;
+#endif
 }
 
 static int train(const train_options *options)
@@ -197,24 +232,43 @@ static int train(const train_options *options)
         return EXIT_FAILURE;
     }
 
+    int positional = options->architecture == MODEL_ARCH_POSITIONAL;
+    int hidden = positional ? 1 : options->legacy_hidden;
+    if (hidden == 0)
+        hidden = DEFAULT_LEGACY_HIDDEN;
     Model *model = model_create(BPE_BASE_VOCAB_SIZE + train_data.bpe.merge_count,
-                                options->context, options->hidden_size);
+                                options->context, hidden);
+    model->architecture = options->architecture;
     model->optimizer = OPTIMIZER_ADAM;
+    /* Sample the same training windows even if initialization consumes a different RNG sequence. */
+    srand(2);
     FILE *metrics = NULL;
     int status = EXIT_SUCCESS;
     int completed = 0;
+    double training_seconds = 0.0;
     while (completed < options->steps)
     {
         int batches = options->steps - completed;
         if (batches > options->checkpoint_interval)
             batches = options->checkpoint_interval;
         double training_loss = 0.0;
-        double validation_loss = 0.0;
-        size_t evaluated_windows = 0;
+        ModelEvalLoss validation;
+        double start = monotonic_seconds();
         if (!model_train_steps(model, &train_data, batches, options->learning_rate,
-                               batches, options->batch_size, &training_loss) ||
-            !model_eval_loss(model, &validation_data, VALIDATION_WINDOWS,
-                             &validation_loss, &evaluated_windows) ||
+                               batches, options->batch_size, &training_loss))
+        {
+            status = EXIT_FAILURE;
+            break;
+        }
+        double end = monotonic_seconds();
+        if (start < 0.0 || end < start)
+        {
+            fprintf(stderr, "Could not measure the training interval.\n");
+            status = EXIT_FAILURE;
+            break;
+        }
+        training_seconds += end - start;
+        if (!model_eval_losses(model, &validation_data, VALIDATION_WINDOWS, &validation) ||
             !model_save(model, &train_data, checkpoint_path))
         {
             status = EXIT_FAILURE;
@@ -225,24 +279,31 @@ static int train(const train_options *options)
         {
             metrics = fopen(metrics_path, "w");
             if (metrics == NULL ||
-                fputs("step,train_loss,val_loss,val_windows\n", metrics) == EOF)
+                fputs("step,train_loss,val_loss,val_windows,val_loss_all_positions,train_seconds\n",
+                      metrics) == EOF)
             {
                 fprintf(stderr, "Could not initialize training metrics in %s.\n", metrics_path);
                 status = EXIT_FAILURE;
                 break;
             }
         }
-        if (fprintf(metrics, "%d,%.17g,%.17g,%zu\n",
-                    completed, training_loss, validation_loss, evaluated_windows) < 0 ||
+        if (fprintf(metrics, "%d,%.17g,%.17g,%zu,",
+                    completed, training_loss, validation.last_position_loss,
+                    validation.windows) < 0 ||
+            (positional && fprintf(metrics, "%.17g", validation.all_positions_loss) < 0) ||
+            fprintf(metrics, ",%.6f\n", training_seconds) < 0 ||
             fflush(metrics) == EOF)
         {
             fprintf(stderr, "Could not write training metrics to %s.\n", metrics_path);
             status = EXIT_FAILURE;
             break;
         }
-        printf("Batches: %d | training loss: %.6f | validation loss: %.6f "
-               "(%zu windows) | checkpoint: %s\n",
-               completed, training_loss, validation_loss, evaluated_windows, checkpoint_path);
+        printf("Batches: %d | training loss: %.6f | validation loss (last position): %.6f "
+               "(%zu windows)", completed, training_loss, validation.last_position_loss,
+               validation.windows);
+        if (positional)
+            printf(" | validation loss (all positions): %.6f", validation.all_positions_loss);
+        printf(" | training time: %.2f s | checkpoint: %s\n", training_seconds, checkpoint_path);
         fflush(stdout);
     }
 
@@ -304,69 +365,126 @@ static int generate_from_prompt(const char *checkpoint_path)
     return EXIT_SUCCESS;
 }
 
-static int evaluate_test(const char *checkpoint_path)
+static int same_tokenizer(const BpeTokenizer *a, const BpeTokenizer *b)
 {
-    Model *model = NULL;
-    corpus checkpoint = {0};
-    model_load(checkpoint_path, &model, &checkpoint);
-    if (model == NULL)
-        return EXIT_FAILURE;
+    if (a->merge_count != b->merge_count)
+        return 0;
+    for (int i = 0; i < a->merge_count; i++)
+        if (a->merges[i].left != b->merges[i].left ||
+            a->merges[i].right != b->merges[i].right)
+            return 0;
+    return 1;
+}
 
+static int evaluate_checkpoints(const char *first, const char *second, int validation)
+{
+    const char *paths[] = {first, second};
+    Model *models[2] = {NULL, NULL};
+    corpus checkpoints[2] = {0};
+    size_t model_count = second == NULL ? 1 : 2;
     corpus raw = {0};
+    corpus block = {0};
+    int status = EXIT_FAILURE;
+    for (size_t i = 0; i < model_count; i++)
+    {
+        model_load(paths[i], &models[i], &checkpoints[i]);
+        if (models[i] == NULL)
+            goto cleanup;
+    }
+    if (second != NULL &&
+        (models[0]->context != models[1]->context ||
+         !same_tokenizer(&checkpoints[0].bpe, &checkpoints[1].bpe)))
+    {
+        fprintf(stderr, "Comparison requires the same context length and BPE merge rules.\n");
+        goto cleanup;
+    }
+
     corpus_load(dataset_path, &raw);
 
     CorpusSplit split;
     if (!corpus_split_paragraphs(raw.text, raw.length, &split))
     {
         fprintf(stderr, "Could not split the corpus into paragraph blocks.\n");
-        free(raw.text);
-        model_free(model);
-        return EXIT_FAILURE;
+        goto cleanup;
     }
 
-    corpus test_data = {
-        .text = raw.text + split.test.start,
-        .length = split.test.length,
-        .bpe = checkpoint.bpe
+    CorpusRange range = validation ? split.validation : split.test;
+    block = (corpus) {
+        .text = raw.text + range.start,
+        .length = range.length,
+        .bpe = checkpoints[0].bpe
     };
-    if (!bpe_encode(&test_data.bpe, (const unsigned char *)test_data.text,
-                    test_data.length, &test_data.token_ids, &test_data.token_count))
+    if (!bpe_encode(&block.bpe, (const unsigned char *)block.text,
+                    block.length, &block.token_ids, &block.token_count))
     {
-        fprintf(stderr, "Could not encode the test block with the checkpoint BPE tokenizer.\n");
-        free(raw.text);
-        model_free(model);
-        return EXIT_FAILURE;
+        fprintf(stderr, "Could not encode the evaluation block with the checkpoint BPE tokenizer.\n");
+        goto cleanup;
     }
 
-    double test_loss = 0.0;
-    size_t evaluated_windows = 0;
-    int ok = model_eval_loss(model, &test_data, 0, &test_loss, &evaluated_windows);
-    if (ok)
-        printf("Test loss: %.6f | windows evaluated: %zu\n",
-               test_loss, evaluated_windows);
+    for (size_t i = 0; i < model_count; i++)
+    {
+        ModelEvalLoss result;
+        if (!model_eval_losses(models[i], &block, validation ? VALIDATION_WINDOWS : 0, &result))
+            goto cleanup;
+        int positional = models[i]->architecture == MODEL_ARCH_POSITIONAL;
+        if (validation)
+        {
+            printf("%s (%s) | val_loss: %.6f | val_windows: %zu",
+                   paths[i], positional ? "SLM6" : "SLM5", result.last_position_loss,
+                   result.windows);
+            if (positional)
+                printf(" | val_loss_all_positions: %.6f", result.all_positions_loss);
+            putchar('\n');
+        }
+        else
+            printf("Test loss: %.6f | windows evaluated: %zu\n",
+                   positional ? result.all_positions_loss : result.last_position_loss,
+                   result.windows);
+    }
 
-    free(test_data.token_ids);
+    if (second != NULL)
+    {
+        const char *prompts[] = {"To be, or not to be", "KING RICHARD:\n", "What light"};
+        for (size_t p = 0; p < sizeof prompts / sizeof prompts[0]; p++)
+        {
+            for (size_t i = 0; i < model_count; i++)
+            {
+                srand(1);
+                printf("\n%s\n%s", paths[i], prompts[p]);
+                generate(models[i], &checkpoints[i], prompts[p], COMPARISON_LENGTH, 1.0f, false);
+                putchar('\n');
+            }
+        }
+    }
+    status = EXIT_SUCCESS;
+cleanup:
+    free(block.token_ids);
     free(raw.text);
-    model_free(model);
-    return ok ? EXIT_SUCCESS : EXIT_FAILURE;
+    for (size_t i = 0; i < model_count; i++)
+        if (models[i] != NULL)
+            model_free(models[i]);
+    return status;
 }
 
 static void print_usage(FILE *stream, const char *program)
 {
     fprintf(stream,
-            "Usage: %s [generate [checkpoint] | train [options] | evaluate test <checkpoint>]\n"
+            "Usage: %s [generate [checkpoint] | train [options]\n"
+            "           | evaluate test <checkpoint>\n"
+            "           | evaluate validation <checkpoint> [other_checkpoint]]\n"
             "  generate defaults to %s.\n"
             "  -n NAME  Model name in " MODEL_DIRECTORY "/ (default: %s)\n"
             "           Use ASCII letters, digits, underscores or hyphens (no leading hyphen).\n"
             "  -c N   Context length in tokens (default: %d)\n"
             "  -b N   Windows per batch (default: %d)\n"
             "  -s N   Training steps (default: %d)\n"
-            "  -H N   Hidden layer size (default: %d)\n"
+            "  -a A   Architecture: slm5 or slm6 (default: slm6)\n"
+            "  -H N   Hidden layer size for slm5 (default: %d)\n"
             "  -i N   Checkpoint interval in steps (default: %d)\n"
             "  -l X   Adam learning rate (default: %g)\n"
             "  -h     Show this help\n",
             program, default_model_path, DEFAULT_MODEL_NAME, DEFAULT_CONTEXT, BATCH_SIZE, DEFAULT_STEPS,
-            HIDDEN_SIZE, CHECKPOINT_INTERVAL, default_learning_rate);
+            DEFAULT_LEGACY_HIDDEN, CHECKPOINT_INTERVAL, default_learning_rate);
 }
 
 int main(int argc, char **argv)
@@ -390,8 +508,8 @@ int main(int argc, char **argv)
     {
         train_options options = {
             .model_name = DEFAULT_MODEL_NAME,
+            .architecture = MODEL_ARCH_POSITIONAL,
             .context = DEFAULT_CONTEXT,
-            .hidden_size = HIDDEN_SIZE,
             .batch_size = BATCH_SIZE,
             .steps = DEFAULT_STEPS,
             .checkpoint_interval = CHECKPOINT_INTERVAL,
@@ -402,7 +520,10 @@ int main(int argc, char **argv)
     }
 
     if (argc == 4 && strcmp(argv[1], "evaluate") == 0 && strcmp(argv[2], "test") == 0)
-        return evaluate_test(argv[3]);
+        return evaluate_checkpoints(argv[3], NULL, 0);
+    if ((argc == 4 || argc == 5) && strcmp(argv[1], "evaluate") == 0 &&
+        strcmp(argv[2], "validation") == 0)
+        return evaluate_checkpoints(argv[3], argc == 5 ? argv[4] : NULL, 1);
 
     print_usage(stderr, argv[0]);
     return EXIT_FAILURE;

@@ -299,6 +299,29 @@ int corpus_sample_tokens(const corpus *data, int context, int *input_ids, int *t
                                   input_ids, target_id);
 }
 
+int corpus_token_sequences_at(const corpus *data, int context, size_t start,
+                              int *input_ids, int *target_ids)
+{
+    if (start >= corpus_token_window_count(data, context))
+        return 0;
+
+    size_t width = (size_t)context;
+    memcpy(input_ids, data->token_ids + start, width * sizeof *input_ids);
+    memcpy(target_ids, data->token_ids + start + 1, width * sizeof *target_ids);
+    return 1;
+}
+
+int corpus_sample_token_sequences(const corpus *data, int context,
+                                  int *input_ids, int *target_ids)
+{
+    size_t windows = corpus_token_window_count(data, context);
+    if (windows == 0)
+        return 0;
+
+    return corpus_token_sequences_at(data, context, random_window_start(windows),
+                                     input_ids, target_ids);
+}
+
 void corpus_sample(corpus *corpus, int context, int *input_ids, int *target_id)
 {
     size_t windows = corpus->length - (size_t)context;
