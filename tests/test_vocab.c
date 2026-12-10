@@ -1,11 +1,11 @@
 /*
  * Tests for the corpus functions in vocab.c.
  *
- * Build and run (from src/):
- *   gcc -Wall -Wextra -o test_vocab test_vocab.c vocab.c matrices.c
- *   ./test_vocab
+ * Build and run (from the project root):
+ *   make tests/test_vocab
+ *   ./tests/test_vocab
  *
- * Tiny Shakespeare: vocab_size ronda 65.
+ * Tiny Shakespeare: vocab_size is around 65.
  */
 
 #include "vocab.h"
@@ -260,6 +260,24 @@ static void test_shakespeare(void)
         return;
     }
 
+    CorpusSplit split;
+    int split_ok = corpus_split_paragraphs(c.text, c.length, &split);
+    check(split_ok, "tiny Shakespeare splits into train, validation and test");
+    if (split_ok)
+    {
+        check(split.train.start == 0 &&
+              split.validation.start == split.train.length &&
+              split.test.start == split.train.length + split.validation.length &&
+              split.test.start + split.test.length == c.length,
+              "Shakespeare split covers contiguous byte ranges");
+        check(split.train.length * 100 >= c.length * 85 &&
+              split.train.length * 100 <= c.length * 95 &&
+              split.validation.length * 100 >= c.length * 2 &&
+              split.validation.length * 100 <= c.length * 8 &&
+              split.test.length * 100 >= c.length * 2,
+              "Shakespeare split stays close to 90/5/5");
+    }
+
     corpus_build_vocab(&c);
     print_vocab(&c);
 
@@ -458,6 +476,151 @@ static void test_token_windows(void)
           "BPE sampling rejects invalid context sizes");
     check(!corpus_sample_tokens(&(corpus){0}, 1, input_ids, &target),
           "BPE sampling rejects an empty token sequence");
+
+    int five_tokens[] = {10, 11, 12, 13, 14};
+    corpus five = {.token_ids = five_tokens,
+                   .token_count = sizeof five_tokens / sizeof five_tokens[0]};
+    check(corpus_token_window_count(&five, 2) == 3,
+          "five tokens with context two have three valid windows");
+    check(corpus_token_window_at(&five, 2, 2, input_ids, &target) &&
+          input_ids[0] == 12 && input_ids[1] == 13 && target == 14,
+          "the final five-token window predicts the fifth token");
+    check(corpus_token_window_count(&five, 5) == 0,
+          "a block with no token after the context has no valid windows");
+}
+
+static void test_corpus_paragraph_split(void)
+{
+    const size_t paragraph_length = 7;
+    const size_t paragraph_count = 100;
+    const size_t length = paragraph_length * paragraph_count;
+    char *text = malloc(length);
+    check(text != NULL, "paragraph-split fixture allocates");
+    if (text == NULL)
+        return;
+
+    for (size_t paragraph = 0; paragraph < paragraph_count; paragraph++)
+    {
+        size_t start = paragraph * paragraph_length;
+        memset(text + start, (int)('A' + paragraph % 26), 5);
+        memcpy(text + start + 5, "\n\n", 2);
+    }
+
+    CorpusSplit split;
+    int ok = corpus_split_paragraphs(text, length, &split);
+    check(ok, "large corpus splits at paragraph boundaries");
+    if (ok)
+    {
+        check(split.train.start == 0 &&
+              split.train.length + split.validation.length + split.test.length == length &&
+              split.validation.start == split.train.length &&
+              split.test.start == split.train.length + split.validation.length,
+              "split ranges are contiguous and cover the entire input");
+        check(split.train.length * 100 >= length * 85 &&
+              split.train.length * 100 <= length * 95 &&
+              split.validation.length * 100 >= length * 2 &&
+              split.validation.length * 100 <= length * 8 &&
+              split.test.length * 100 >= length * 2,
+              "split sizes stay close to 90/5/5 percentages");
+        check(split.train.length % paragraph_length == 0 &&
+              split.validation.length % paragraph_length == 0 &&
+              split.test.length % paragraph_length == 0,
+              "every split boundary follows a complete paragraph");
+        check(memcmp(text, text + split.train.start, split.train.length) == 0 &&
+              memcmp(text + split.validation.start,
+                     text + split.train.length, split.validation.length) == 0 &&
+              memcmp(text + split.test.start,
+                     text + split.train.length + split.validation.length,
+                     split.test.length) == 0,
+              "joining the split ranges reproduces the source bytes");
+    }
+    free(text);
+
+    const char crlf_text[] = "aaa\r\n\r\nbbb\r\n\r\nccc\r\n\r\nddd\r\n\r\neee\r\n\r\n"
+                             "fff\r\n\r\nggg\r\n\r\nhhh\r\n\r\niii\r\n\r\njjj\r\n\r\n"
+                             "kkk\r\n\r\nlll\r\n\r\nmmm\r\n\r\nnnn\r\n\r\nooo\r\n\r\n"
+                             "ppp\r\n\r\nqqq\r\n\r\nrrr\r\n\r\nsss\r\n\r\nttt\r\n\r\n"
+                             "uuu\r\n\r\nvvv\r\n\r\nwww\r\n\r\nxxx\r\n\r\nyyy\r\n\r\n"
+                             "zzz\r\n\r\naaa\r\n\r\nbbb\r\n\r\nccc\r\n\r\nddd\r\n\r\n"
+                             "eee\r\n\r\nfff\r\n\r\nggg\r\n\r\nhhh\r\n\r\niii\r\n\r\n"
+                             "jjj\r\n\r\nkkk\r\n\r\nlll\r\n\r\nmmm\r\n\r\nnnn\r\n\r\n"
+                             "ooo\r\n\r\nppp\r\n\r\nqqq\r\n\r\nrrr\r\n\r\nsss\r\n\r\n"
+                             "ttt\r\n\r\nuuu\r\n\r\nvvv\r\n\r\nwww\r\n\r\nxxx\r\n\r\nyyy\r\n\r\n"
+                             "zzz\r\n\r\naaa\r\n\r\nbbb\r\n\r\nccc\r\n\r\nddd\r\n\r\neee\r\n\r\n"
+                             "fff\r\n\r\nggg\r\n\r\nhhh\r\n\r\niii\r\n\r\njjj\r\n\r\n"
+                             "kkk\r\n\r\nlll\r\n\r\nmmm\r\n\r\nnnn\r\n\r\nooo\r\n\r\n"
+                             "ppp\r\n\r\nqqq\r\n\r\nrrr\r\n\r\nsss\r\n\r\nttt\r\n\r\n"
+                             "uuu\r\n\r\nvvv\r\n\r\nwww\r\n\r\nxxx\r\n\r\nyyy\r\n\r\n"
+                             "zzz\r\n\r\naaa\r\n\r\nbbb\r\n\r\nccc\r\n\r\nddd\r\n\r\neee\r\n\r\n"
+                             "fff\r\n\r\nggg\r\n\r\nhhh\r\n\r\niii\r\n\r\njjj\r\n\r\n"
+                             "kkk\r\n\r\nlll\r\n\r\nmmm\r\n\r\nnnn\r\n\r\nooo\r\n\r\n"
+                             "ppp\r\n\r\nqqq\r\n\r\nrrr\r\n\r\nsss\r\n\r\nttt\r\n\r\n";
+    check(corpus_split_paragraphs(crlf_text, sizeof crlf_text - 1, &split),
+          "CRLF paragraph separators are supported");
+    check(!corpus_split_paragraphs("short text", 10, &split),
+          "unsplittable text returns failure");
+    check(!corpus_split_paragraphs(NULL, length, &split),
+          "null input returns failure");
+    check(!corpus_split_paragraphs("long enough text", 16, NULL),
+          "null output returns failure");
+}
+
+static void test_bpe_uses_training_range_only(void)
+{
+    const size_t paragraph_length = 7;
+    const size_t paragraph_count = 100;
+    const size_t length = paragraph_length * paragraph_count;
+    char *text = malloc(length);
+    check(text != NULL, "BPE split fixture allocates");
+    if (text == NULL)
+        return;
+
+    for (size_t paragraph = 0; paragraph < paragraph_count; paragraph++)
+    {
+        size_t start = paragraph * paragraph_length;
+        int byte = paragraph >= 92 ? 'x' : 'a';
+        memset(text + start, byte, 5);
+        memcpy(text + start + 5, "\n\n", 2);
+    }
+
+    CorpusSplit split;
+    int ok = corpus_split_paragraphs(text, length, &split);
+    corpus train = {0};
+    corpus validation = {0};
+    if (ok)
+    {
+        train.text = text + split.train.start;
+        train.length = split.train.length;
+        validation.text = text + split.validation.start;
+        validation.length = split.validation.length;
+        ok = bpe_train(&train) &&
+             bpe_encode(&train.bpe, (const unsigned char *)validation.text,
+                        validation.length, &validation.token_ids,
+                        &validation.token_count);
+    }
+    check(ok, "BPE trains on the training range and encodes validation");
+    if (ok)
+    {
+        int validation_pair_is_unmerged = 1;
+        for (int i = 0; i < train.bpe.merge_count; i++)
+        {
+            if (train.bpe.merges[i].left == 'x' &&
+                train.bpe.merges[i].right == 'x')
+                validation_pair_is_unmerged = 0;
+        }
+        int validation_pair_remains = 0;
+        for (size_t i = 1; i < validation.token_count; i++)
+        {
+            if (validation.token_ids[i - 1] == 'x' &&
+                validation.token_ids[i] == 'x')
+                validation_pair_remains = 1;
+        }
+        check(validation_pair_is_unmerged && validation_pair_remains,
+              "a pair exclusive to validation is not learned by BPE");
+    }
+    free(validation.token_ids);
+    free(train.token_ids);
+    free(text);
 }
 
 int main(void)
@@ -471,6 +634,8 @@ int main(void)
     test_sample_and_one_hot();
     test_bpe_roundtrip();
     test_token_windows();
+    test_corpus_paragraph_split();
+    test_bpe_uses_training_range_only();
 
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

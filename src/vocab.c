@@ -51,6 +51,47 @@ void corpus_load(char *path, corpus *corpus)
     corpus->length = len;
 }
 
+static size_t next_paragraph_boundary(const char *text, size_t length, size_t position)
+{
+    for (size_t i = position; i < length; i++)
+    {
+        if (text[i] != '\n')
+            continue;
+
+        size_t next = i + 1;
+        if (next < length && text[next] == '\r')
+            next++;
+        if (next < length && text[next] == '\n')
+            return next + 1;
+    }
+    return length;
+}
+
+int corpus_split_paragraphs(const char *text, size_t length, CorpusSplit *split)
+{
+    if (text == NULL || split == NULL || length < 3)
+        return 0;
+
+    size_t train_target = length / 10 * 9 + length % 10 * 9 / 10;
+    size_t validation_target = train_target + length / 20;
+    if (validation_target >= length)
+        return 0;
+
+    size_t train_end = next_paragraph_boundary(text, length, train_target);
+    if (train_end == length)
+        return 0;
+    size_t validation_end = next_paragraph_boundary(text, length, validation_target);
+    if (validation_end <= train_end || validation_end >= length)
+        return 0;
+
+    *split = (CorpusSplit){
+        .train = {0, train_end},
+        .validation = {train_end, validation_end - train_end},
+        .test = {validation_end, length - validation_end}
+    };
+    return 1;
+}
+
 static int copy_byte_ids(const unsigned char *bytes, size_t length, int **ids)
 {
     *ids = NULL;
@@ -229,7 +270,7 @@ static size_t random_window_start(size_t windows)
     return (((size_t)rand() << 15) | (size_t)rand()) % windows;
 }
 
-static size_t token_window_count(const corpus *data, int context)
+size_t corpus_token_window_count(const corpus *data, int context)
 {
     if (context <= 0 || data->token_ids == NULL || (size_t)context >= data->token_count)
         return 0;
@@ -239,7 +280,7 @@ static size_t token_window_count(const corpus *data, int context)
 int corpus_token_window_at(const corpus *data, int context, size_t start,
                            int *input_ids, int *target_id)
 {
-    if (start >= token_window_count(data, context))
+    if (start >= corpus_token_window_count(data, context))
         return 0;
 
     size_t width = (size_t)context;
@@ -250,7 +291,7 @@ int corpus_token_window_at(const corpus *data, int context, size_t start,
 
 int corpus_sample_tokens(const corpus *data, int context, int *input_ids, int *target_id)
 {
-    size_t windows = token_window_count(data, context);
+    size_t windows = corpus_token_window_count(data, context);
     if (windows == 0)
         return 0;
 

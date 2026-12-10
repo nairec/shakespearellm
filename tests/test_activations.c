@@ -2,8 +2,8 @@
  * Tests for activations.c.
  *
  * Build and run:
- *   gcc -Wall -Wextra -o test_activations test_activations.c activations.c matrices.c -lm
- *   ./test_activations
+ *   make tests/test_activations
+ *   ./tests/test_activations
  *
  * Shape errors call exit(), so those cases run in a child process.
  */

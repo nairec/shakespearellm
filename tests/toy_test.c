@@ -80,7 +80,7 @@ int main(int argc, char **argv)
     const float learning_rate = optimizer == OPTIMIZER_ADAM ? 0.001f : 0.1f;
     printf("Toy Hello, hello | contexto=%d | optimizador=%s\n",
            context, optimizer == OPTIMIZER_ADAM ? "Adam" : "SGD");
-    if (!model_train_steps(model, &toy, steps, learning_rate, 1000, 1))
+    if (!model_train_steps(model, &toy, steps, learning_rate, 1000, 1, NULL))
     {
         model_free(model);
         free(toy.token_ids);

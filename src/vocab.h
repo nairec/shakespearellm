@@ -34,7 +34,19 @@ typedef struct {
     size_t token_count;
 } corpus;
 
+typedef struct {
+    size_t start;
+    size_t length;
+} CorpusRange;
 
+typedef struct {
+    CorpusRange train;
+    CorpusRange validation;
+    CorpusRange test;
+} CorpusSplit;
+
+/* Divide byte ranges at paragraph boundaries into deterministic 90/5/5 sets. */
+int corpus_split_paragraphs(const char *text, size_t length, CorpusSplit *split);
 
 void corpus_load(char* path, corpus* corpus);
 /* Train BPE and store the final token sequence. Zero-initialize the corpus
@@ -53,6 +65,8 @@ unsigned char vocab_decode_char(corpus* corpus, int id);
 
 /* Copy context tokens and the following target. Return 0 if no window fits. */
 int corpus_sample_tokens(const corpus *data, int context, int *input_ids, int *target_id);
+/* Return the number of valid context/target windows, or 0 when none fit. */
+size_t corpus_token_window_count(const corpus *data, int context);
 /* Copy the window at start. Return 0 if it does not fit. */
 int corpus_token_window_at(const corpus *data, int context, size_t start,
                            int *input_ids, int *target_id);

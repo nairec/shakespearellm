@@ -550,9 +550,83 @@ void model_step(Model *model, float lr, int target_id, int *input_ids)
         model_compute_descent(model, lr, 1);
 }
 
-int model_train_steps(Model *model, const corpus *data, int steps, float learning_rate,
-                      int log_every, int batch_size)
+int model_eval_loss(Model *model, const corpus *data, size_t max_windows,
+                    double *mean_loss, size_t *windows_evaluated)
 {
+    if (mean_loss == NULL || windows_evaluated == NULL)
+    {
+        fprintf(stderr, "model_eval_loss: output values must not be null\n");
+        return 0;
+    }
+    *mean_loss = 0.0;
+    *windows_evaluated = 0;
+
+    if (model == NULL || data == NULL ||
+        model->vocab_size != BPE_BASE_VOCAB_SIZE + data->bpe.merge_count ||
+        data->token_ids == NULL)
+    {
+        fprintf(stderr, "model_eval_loss: incompatible model or token data\n");
+        return 0;
+    }
+
+    size_t available = corpus_token_window_count(data, model->context);
+    if (available == 0)
+    {
+        fprintf(stderr, "model_eval_loss: no windows fit the model context\n");
+        return 0;
+    }
+
+    size_t count = max_windows == 0 || max_windows > available
+        ? available : max_windows;
+    int input_ids[model->context];
+    int target_id;
+    matrix *input = matrix_create(model->context, D);
+    double loss_sum = 0.0;
+
+    for (size_t i = 0; i < count; i++)
+    {
+        size_t start = count == 1 ? 0 :
+            (size_t)(((long double)i * (long double)(available - 1)) /
+                     (long double)(count - 1));
+        if (!corpus_token_window_at(data, model->context, start, input_ids, &target_id))
+        {
+            fprintf(stderr, "model_eval_loss: could not read token window\n");
+            matrix_free(input);
+            return 0;
+        }
+        int valid_ids = target_id >= 0 && target_id < model->vocab_size;
+        for (int t = 0; t < model->context; t++)
+            if (input_ids[t] < 0 || input_ids[t] >= model->vocab_size)
+                valid_ids = 0;
+        if (!valid_ids)
+        {
+            fprintf(stderr, "model_eval_loss: token ID is outside the model vocabulary\n");
+            matrix_free(input);
+            return 0;
+        }
+
+        model_embed_window(model, input_ids, input);
+        float loss = model_forward_loss(model, input, target_id);
+        if (!isfinite(loss))
+        {
+            fprintf(stderr, "model_eval_loss: NaN or infinite loss\n");
+            matrix_free(input);
+            return 0;
+        }
+        loss_sum += loss;
+    }
+
+    matrix_free(input);
+    *mean_loss = loss_sum / (double)count;
+    *windows_evaluated = count;
+    return 1;
+}
+
+int model_train_steps(Model *model, const corpus *data, int steps, float learning_rate,
+                      int log_every, int batch_size, double *mean_loss)
+{
+    if (mean_loss != NULL)
+        *mean_loss = 0.0;
     if (batch_size <= 0)
     {
         fprintf(stderr, "model_train_steps: batch_size must be positive\n");
@@ -567,7 +641,10 @@ int model_train_steps(Model *model, const corpus *data, int steps, float learnin
     if (log_every == 0) log_every = 1;
     int input_ids[model->context];
     int target_id;
-    double mean = 0.0;
+    double interval_loss = 0.0;
+    double total_loss = 0.0;
+    size_t interval_targets = 0;
+    size_t total_targets = 0;
     matrix *input = matrix_create(model->context, D);
 
     for (int i = 0; i < steps; i++)
@@ -589,20 +666,26 @@ int model_train_steps(Model *model, const corpus *data, int steps, float learnin
                 return 0;
             }
 
-            mean += loss;
+            interval_loss += loss;
+            total_loss += loss;
+            interval_targets++;
+            total_targets++;
             model_compute_step(model, target_id, input_ids);
         }
         model_compute_descent(model, learning_rate, batch_size);
         model_zero_batch_gradients(model);
         if ((i + 1) % log_every == 0)
         {
-            fprintf(stdout, "step %d: loss %f\n", i + 1,
-                    mean / ((double)log_every * batch_size));
-            mean = 0.0f;
+            fprintf(stdout, "step %d: training loss %f\n", i + 1,
+                    interval_loss / (double)interval_targets);
+            interval_loss = 0.0;
+            interval_targets = 0;
         }
     }
 
     matrix_free(input);
+    if (mean_loss != NULL && total_targets > 0)
+        *mean_loss = total_loss / (double)total_targets;
     return 1;
 }
 

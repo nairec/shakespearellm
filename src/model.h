@@ -76,7 +76,11 @@ void model_compute_step(Model* model, int target_id, int* input_ids);
 void model_compute_descent(Model* model, float lr, int n_windows);
 void model_step(Model* model, float lr, int target_id, int* input_ids);
 int model_train_steps(Model *model, const corpus *data, int steps, float learning_rate,
-                      int log_every, int batch_size);
+                      int log_every, int batch_size, double *mean_loss);
+/* Evaluate up to max_windows evenly spaced windows (0 means all). Returns 1 on
+ * success and reports the mean target-token loss and number of windows used. */
+int model_eval_loss(Model *model, const corpus *data, size_t max_windows,
+                    double *mean_loss, size_t *windows_evaluated);
 int model_save(const Model *model, const corpus *data, const char *path);
 /* On success, initializes an empty corpus with the checkpoint tokenizer. */
 void model_load(const char *path, Model **model, corpus *data);

@@ -2,8 +2,8 @@
  * Forward pass and finite-difference gradient check.
  *
  * Build and run (from the project root):
- *   gcc -Wall -Wextra -o test_model src/test_model.c src/model.c src/activations.c src/vocab.c src/matrices.c -lm
- *   ./test_model
+ *   make tests/test_model
+ *   ./tests/test_model
  */
 
 #include "model.h"
@@ -376,6 +376,69 @@ static void test_adam_update(void)
     model_free(model);
 }
 
+static void test_model_eval_loss_is_read_only(void)
+{
+    int tokens[] = {97, 98, 99, 100, 101};
+    corpus data = {.token_ids = tokens, .token_count = sizeof tokens / sizeof tokens[0]};
+    Model *model = model_create(BPE_BASE_VOCAB_SIZE, 2, 4);
+    model->optimizer = OPTIMIZER_ADAM;
+    model->adam_step = 23;
+
+    matrix *parameters[] = {
+        &model->E, &model->w1, &model->b1, &model->w2, &model->b2,
+        &model->attention1.Wq, &model->attention1.Wk, &model->attention1.Wv,
+        &model->attention1.Wo, &model->attention1.bq, &model->attention1.bk,
+        &model->attention1.bv, &model->attention1.bo, &model->attention1.norm_scale,
+        &model->attention1.norm_bias, &model->attention2.Wq, &model->attention2.Wk,
+        &model->attention2.Wv, &model->attention2.Wo, &model->attention2.bq,
+        &model->attention2.bk, &model->attention2.bv, &model->attention2.bo,
+        &model->attention2.norm_scale, &model->attention2.norm_bias
+    };
+    float *snapshots[sizeof parameters / sizeof parameters[0]] = {0};
+    int snapshots_ok = 1;
+    for (size_t i = 0; i < sizeof parameters / sizeof parameters[0]; i++)
+    {
+        size_t count = (size_t)parameters[i]->rows * (size_t)parameters[i]->cols;
+        snapshots[i] = malloc(count * sizeof *snapshots[i]);
+        if (snapshots[i] == NULL)
+        {
+            snapshots_ok = 0;
+            break;
+        }
+        memcpy(snapshots[i], parameters[i]->data, count * sizeof *snapshots[i]);
+    }
+
+    double first_loss = 0.0;
+    double second_loss = 0.0;
+    size_t first_count = 0;
+    size_t second_count = 0;
+    int first_ok = model_eval_loss(model, &data, 0, &first_loss, &first_count);
+    int second_ok = model_eval_loss(model, &data, 0, &second_loss, &second_count);
+    check(first_ok && second_ok && first_count == 3 && second_count == 3,
+          "model_eval_loss evaluates all context windows");
+    check(first_ok && second_ok && first_loss == second_loss,
+          "repeated model_eval_loss calls return the same mean loss");
+
+    int parameters_unchanged = snapshots_ok;
+    for (size_t i = 0; i < sizeof parameters / sizeof parameters[0]; i++)
+    {
+        size_t count = (size_t)parameters[i]->rows * (size_t)parameters[i]->cols;
+        if (snapshots[i] == NULL ||
+            memcmp(snapshots[i], parameters[i]->data, count * sizeof *snapshots[i]) != 0)
+            parameters_unchanged = 0;
+        free(snapshots[i]);
+    }
+    check(parameters_unchanged && model->adam_step == 23,
+          "model_eval_loss leaves all weights and the Adam counter unchanged");
+
+    size_t limited_count = 0;
+    double limited_loss = 0.0;
+    check(model_eval_loss(model, &data, 2, &limited_loss, &limited_count) &&
+          limited_count == 2 && isfinite(limited_loss),
+          "model_eval_loss can select a fixed number of windows");
+    model_free(model);
+}
+
 static void test_context_64_adam_batch(void)
 {
     int tokens[128];
@@ -385,8 +448,11 @@ static void test_context_64_adam_batch(void)
 
     Model *model = model_create(BPE_BASE_VOCAB_SIZE, 64, 4);
     model->optimizer = OPTIMIZER_ADAM;
-    check(model_train_steps(model, &data, 1, 0.001f, 1, 2),
+    double training_loss = 0.0;
+    check(model_train_steps(model, &data, 1, 0.001f, 1, 2, &training_loss),
           "BPE model trains with context 64");
+    check(isfinite(training_loss) && training_loss > 0.0,
+          "training reports a finite mean loss over its target tokens");
 
     int finite_parameters = 1;
     for (int b = 0; b < 2; b++)
@@ -566,7 +632,7 @@ static void test_hello_overfit(void)
     srand(1);
     const int context = 6;
     Model *model = model_create(BPE_BASE_VOCAB_SIZE + hello.bpe.merge_count, context, 32);
-    check(model_train_steps(model, &hello, 4000, 0.1f, 1000, 1), "Hello trains on BPE windows");
+    check(model_train_steps(model, &hello, 4000, 0.1f, 1000, 1, NULL), "Hello trains on BPE windows");
 
     float mean = 0.0f;
     int input_ids[6];
@@ -638,6 +704,7 @@ int main(void)
     test_gradients();
     test_repeated_bpe_gradient();
     test_batch_gradients();
+    test_model_eval_loss_is_read_only();
     test_adam_update();
     test_context_64_adam_batch();
     test_shakespeare_forward();

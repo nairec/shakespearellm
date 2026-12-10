@@ -2,8 +2,8 @@
  * Tests for matrices.c.
  *
  * Build and run:
- *   gcc -Wall -Wextra -o test_matrix test_matrix.c matrices.c
- *   ./test_matrix
+ *   make tests/test_matrix
+ *   ./tests/test_matrix
  *
  * Shape errors call exit(), so those cases run in a child process.
  */
