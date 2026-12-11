@@ -112,6 +112,8 @@ static int parse_train_options(int argc, char **argv, train_options *options)
                 options->architecture = MODEL_ARCH_LEGACY_FLAT;
             else if (strcmp(value, "slm6") == 0)
                 options->architecture = MODEL_ARCH_POSITIONAL;
+            else if (strcmp(value, "slm7") == 0)
+                options->architecture = MODEL_ARCH_POSITIONAL_EMBEDDINGS;
             else
                 valid = 0;
         }
@@ -232,13 +234,16 @@ static int train(const train_options *options)
         return EXIT_FAILURE;
     }
 
-    int positional = options->architecture == MODEL_ARCH_POSITIONAL;
+    int positional = options->architecture != MODEL_ARCH_LEGACY_FLAT;
     int hidden = positional ? 1 : options->legacy_hidden;
     if (hidden == 0)
         hidden = DEFAULT_LEGACY_HIDDEN;
     Model *model = model_create(BPE_BASE_VOCAB_SIZE + train_data.bpe.merge_count,
                                 options->context, hidden);
-    model->architecture = options->architecture;
+    if (options->architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS)
+        model_enable_position_embeddings(model);
+    else
+        model->architecture = options->architecture;
     model->optimizer = OPTIMIZER_ADAM;
     /* Sample the same training windows even if initialization consumes a different RNG sequence. */
     srand(2);
@@ -426,11 +431,13 @@ static int evaluate_checkpoints(const char *first, const char *second, int valid
         ModelEvalLoss result;
         if (!model_eval_losses(models[i], &block, validation ? VALIDATION_WINDOWS : 0, &result))
             goto cleanup;
-        int positional = models[i]->architecture == MODEL_ARCH_POSITIONAL;
+        int positional = models[i]->architecture != MODEL_ARCH_LEGACY_FLAT;
+        const char *architecture = models[i]->architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS
+            ? "SLM7" : positional ? "SLM6" : "SLM5";
         if (validation)
         {
             printf("%s (%s) | val_loss: %.6f | val_windows: %zu",
-                   paths[i], positional ? "SLM6" : "SLM5", result.last_position_loss,
+                   paths[i], architecture, result.last_position_loss,
                    result.windows);
             if (positional)
                 printf(" | val_loss_all_positions: %.6f", result.all_positions_loss);
@@ -478,7 +485,7 @@ static void print_usage(FILE *stream, const char *program)
             "  -c N   Context length in tokens (default: %d)\n"
             "  -b N   Windows per batch (default: %d)\n"
             "  -s N   Training steps (default: %d)\n"
-            "  -a A   Architecture: slm5 or slm6 (default: slm6)\n"
+            "  -a A   Architecture: slm5, slm6 or slm7 (default: slm6)\n"
             "  -H N   Hidden layer size for slm5 (default: %d)\n"
             "  -i N   Checkpoint interval in steps (default: %d)\n"
             "  -l X   Adam learning rate (default: %g)\n"

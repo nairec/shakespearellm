@@ -81,7 +81,7 @@ void generate_to_stream(Model *model, const corpus *data, const char *prompt,
         model_embed_window(model, ids, input_vects);
         const float *next_token_probs;
         const float *next_token_logits;
-        if (model->architecture == MODEL_ARCH_POSITIONAL)
+        if (model->architecture != MODEL_ARCH_LEGACY_FLAT)
         {
             model_forward_positions(model, input_vects);
             size_t last_row = (context - 1) * (size_t)model->vocab_size;
