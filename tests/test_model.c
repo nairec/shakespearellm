@@ -107,7 +107,7 @@ static size_t capture_greedy_generation(Model *model, const corpus *data,
     FILE *capture = fopen(capture_path, "w+b");
     if (capture == NULL)
         return 0;
-    generate_to_stream(model, data, prompt, n_tokens, 1.0f, true, capture);
+    generate_to_stream(model, data, prompt, n_tokens, 1.0f, 1, capture);
     fflush(capture);
     rewind(capture);
     size_t length = fread(bytes, 1, capacity, capture);
@@ -960,6 +960,187 @@ static void test_invalid_checkpoints(const Model *model, const corpus *data, con
         check(0, "write SLM4 fixture");
 }
 
+static double feed_forward_objective(FeedForward *block, matrix *input, matrix *dy)
+{
+    feed_forward_run(block, input);
+    double loss = 0.0;
+    for (int i = 0; i < input->rows * input->cols; i++)
+        loss += (double)block->output->data[i] * dy->data[i];
+    return loss;
+}
+
+static void test_feed_forward(void)
+{
+    FeedForward block;
+    feed_forward_init(&block, 2, 1);
+    for (int i = 0; i < FF_PARAMETER_COUNT; i++)
+        matrix_fill(block.parameters[i].value, 0.0f);
+    block.parameters[FF_W1].value->data[0] = 2.0f;
+    block.parameters[FF_B1].value->data[0] = 1.0f;
+    block.parameters[FF_W2].value->data[0] = 3.0f;
+    block.parameters[FF_B2].value->data[0] = 0.5f;
+    float x[] = {2.0f, -2.0f};
+    float dy_data[] = {0.5f, -0.75f};
+    float dx_data[2];
+    matrix input = {2, 1, x};
+    matrix dy = {2, 1, dy_data};
+    matrix dx = {2, 1, dx_data};
+
+    feed_forward_run(&block, &input);
+    check(block.output->data[0] == 17.5f && block.output->data[1] == -1.5f,
+          "feed-forward applies ReLU and adds the residual to each row");
+    x[1] = 10.0f;
+    feed_forward_run(&block, &input);
+    check(block.output->data[0] == 17.5f, "feed-forward rows are independent");
+    x[1] = -2.0f;
+    feed_forward_run(&block, &input);
+    feed_forward_zero_gradients(&block);
+    feed_forward_backward(&block, &input, &dy, &dx);
+
+    const float epsilon = 1e-3f;
+    int matches = 1;
+    for (int i = 0; i < FF_PARAMETER_COUNT + input.rows; i++)
+    {
+        float *value = i < FF_PARAMETER_COUNT ? block.parameters[i].value->data
+                                             : &x[i - FF_PARAMETER_COUNT];
+        float analytic = i < FF_PARAMETER_COUNT ? block.parameters[i].gradient->data[0]
+                                               : dx_data[i - FF_PARAMETER_COUNT];
+        float original = *value;
+        *value = original + epsilon;
+        double plus = feed_forward_objective(&block, &input, &dy);
+        *value = original - epsilon;
+        double minus = feed_forward_objective(&block, &input, &dy);
+        *value = original;
+        matches &= fabs((plus - minus) / (2 * epsilon) - analytic) < 0.002;
+    }
+    check(matches, "feed-forward weights, biases and input gradients match finite differences");
+    feed_forward_free(&block);
+}
+
+static double slm8_loss_with_parameter(Model *model, matrix *input, corpus *data,
+                                       float *parameter, float value)
+{
+    *parameter = value;
+    int ids[] = {data->token_ids[0], data->token_ids[1]};
+    model_embed_window(model, ids, input);
+    model_forward_positions(model, input);
+    float losses[2];
+    if (!model_position_losses(model, data->token_ids + 1, losses))
+        return NAN;
+    return ((double)losses[0] + losses[1]) / 2.0;
+}
+
+static void test_slm8(void)
+{
+    int tokens[] = {'a', 'b', 'c'};
+    corpus data = {.token_ids = tokens, .token_count = 3};
+    srand(173);
+    Model *model = model_create(BPE_BASE_VOCAB_SIZE, 2, 1);
+    model_enable_position_embeddings(model);
+    matrix *input = matrix_create(2, model->E.cols);
+    model_embed_window(model, tokens, input);
+    model_forward_positions(model, input);
+    float slm7_logits[2 * BPE_BASE_VOCAB_SIZE];
+    memcpy(slm7_logits, model->position_logits.data, sizeof slm7_logits);
+
+    model_enable_feed_forward(model);
+    FeedForward *blocks[] = {&model->feed_forward1, &model->feed_forward2};
+    for (int b = 0; b < 2; b++)
+    {
+        matrix *w2 = blocks[b]->parameters[FF_W2].value;
+        matrix_fill(w2, 0.0f);
+    }
+    model_forward_positions(model, input);
+    check(memcmp(slm7_logits, model->position_logits.data, sizeof slm7_logits) == 0,
+          "SLM8 reproduces SLM7 logits with both feed-forward branches zeroed");
+
+    for (int b = 0; b < 2; b++)
+        matrix_rand_uniform(blocks[b]->parameters[FF_W2].value, -0.1f, 0.1f);
+    model_forward_positions(model, input);
+    float first_row[BPE_BASE_VOCAB_SIZE];
+    memcpy(first_row, model->position_logits.data, sizeof first_row);
+    int changed[] = {'a', 'z'};
+    model_embed_window(model, changed, input);
+    model_forward_positions(model, input);
+    check(memcmp(first_row, model->position_logits.data, sizeof first_row) == 0,
+          "SLM8 earlier logits are independent of future tokens");
+
+    float *parameters[] = {
+        blocks[0]->parameters[FF_B2].value->data,
+        blocks[1]->parameters[FF_B2].value->data,
+        model->position_embeddings.data,
+        model->position_w.data + 'b'
+    };
+    float before[4];
+    double numeric[4];
+    const float epsilon = 0.002f;
+    for (int i = 0; i < 4; i++)
+    {
+        before[i] = *parameters[i];
+        double plus = slm8_loss_with_parameter(model, input, &data, parameters[i], before[i] + epsilon);
+        double minus = slm8_loss_with_parameter(model, input, &data, parameters[i], before[i] - epsilon);
+        *parameters[i] = before[i];
+        numeric[i] = (plus - minus) / (2 * epsilon);
+    }
+    const float lr = 0.01f;
+    int trained = model_train_steps(model, &data, 1, lr, 1, 2, NULL);
+    int matches = trained;
+    for (int i = 0; i < 4; i++)
+        matches &= fabs((before[i] - *parameters[i]) / lr - numeric[i]) < 0.003;
+    check(matches, "SLM8 batched backpropagation matches the mean loss gradient end to end");
+
+    model->optimizer = OPTIMIZER_ADAM;
+    float ff1_before = *parameters[0];
+    float ff2_before = *parameters[1];
+    trained = model_train_steps(model, &data, 1, lr, 1, 1, NULL);
+    check(trained && model->adam_step == 1 &&
+          *parameters[0] != ff1_before && *parameters[1] != ff2_before,
+          "SLM8 updates both feed-forward blocks with one shared Adam step");
+
+    const char *path = "test_slm8_checkpoint.bin";
+    int saved = model_save(model, &data, path);
+    Model *loaded = NULL;
+    corpus checkpoint = {0};
+    if (saved)
+        model_load(path, &loaded, &checkpoint);
+    check(loaded != NULL && loaded->architecture == MODEL_ARCH_FEED_FORWARD,
+          "SLM8 saves and loads its own checkpoint format");
+    if (loaded != NULL)
+    {
+        model_embed_window(model, tokens, input);
+        model_forward_positions(model, input);
+        model_embed_window(loaded, tokens, input);
+        model_forward_positions(loaded, input);
+        check(memcmp(model->position_logits.data, loaded->position_logits.data,
+                     sizeof slm7_logits) == 0, "SLM8 checkpoint preserves logits exactly");
+        const char *prompts[] = {"a", "abcdef"};
+        const char *checks[] = {"SLM8 generates from a left-padded prompt",
+                                "SLM8 generates from the tail of a long prompt"};
+        for (int i = 0; i < 2; i++)
+        {
+            unsigned char expected[5], generated[5];
+            size_t n = expected_greedy_sequence(loaded, &checkpoint, prompts[i], 4,
+                                                expected, sizeof expected);
+            size_t actual = capture_greedy_generation(loaded, &checkpoint, prompts[i], 4,
+                                                      generated, sizeof generated);
+            check(n == 4 && actual == n && memcmp(expected, generated, n) == 0, checks[i]);
+        }
+    }
+    float invalid = NAN;
+    if (saved && overwrite_checkpoint(path, -(long)sizeof invalid, SEEK_END, &invalid, sizeof invalid))
+        check_checkpoint_rejected(path, "SLM8 rejects nonfinite feed-forward parameters");
+    else
+        check(0, "write nonfinite SLM8 fixture");
+    if (saved && overwrite_checkpoint(path, 0, SEEK_END, "x", 1))
+        check_checkpoint_rejected(path, "SLM8 rejects a checkpoint with an incorrect size");
+    else
+        check(0, "write SLM8 fixture with an incorrect size");
+    remove(path);
+    model_free(loaded);
+    model_free(model);
+    matrix_free(input);
+}
+
 static void test_hello_overfit(void)
 {
     char line[] = "Hello, hello\n";
@@ -1209,6 +1390,8 @@ static void test_hello_overfit(void)
 
 int main(void)
 {
+    test_feed_forward();
+    test_slm8();
     test_create_and_forward();
     test_position_forward_is_causal();
     test_position_embeddings_are_added_by_window_index();

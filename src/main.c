@@ -43,18 +43,18 @@ typedef struct {
     float learning_rate;
 } train_options;
 
-static int parse_positive_int(const char *text, int *result)
+static int parse_int_at_least(const char *text, int minimum, int *result)
 {
     char *end;
     errno = 0;
     long value = strtol(text, &end, 10);
-    if (errno == ERANGE || end == text || *end != '\0' || value < 1 || value >= INT_MAX)
+    if (errno == ERANGE || end == text || *end != '\0' || value < minimum || value >= INT_MAX)
         return 0;
     *result = (int)value;
     return 1;
 }
 
-static int parse_learning_rate(const char *text, float *result)
+static int parse_positive_float(const char *text, float *result)
 {
     char *end;
     errno = 0;
@@ -114,13 +114,15 @@ static int parse_train_options(int argc, char **argv, train_options *options)
                 options->architecture = MODEL_ARCH_POSITIONAL;
             else if (strcmp(value, "slm7") == 0)
                 options->architecture = MODEL_ARCH_POSITIONAL_EMBEDDINGS;
+            else if (strcmp(value, "slm8") == 0)
+                options->architecture = MODEL_ARCH_FEED_FORWARD;
             else
                 valid = 0;
         }
         else if (field != NULL)
-            valid = parse_positive_int(value, field);
+            valid = parse_int_at_least(value, 1, field);
         else
-            valid = parse_learning_rate(value, &options->learning_rate);
+            valid = parse_positive_float(value, &options->learning_rate);
         if (!valid)
         {
             fprintf(stderr, "Invalid value for %s: %s\n", flag, value);
@@ -240,10 +242,13 @@ static int train(const train_options *options)
         hidden = DEFAULT_LEGACY_HIDDEN;
     Model *model = model_create(BPE_BASE_VOCAB_SIZE + train_data.bpe.merge_count,
                                 options->context, hidden);
-    if (options->architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS)
+    if (options->architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS ||
+        options->architecture == MODEL_ARCH_FEED_FORWARD)
         model_enable_position_embeddings(model);
     else
         model->architecture = options->architecture;
+    if (options->architecture == MODEL_ARCH_FEED_FORWARD)
+        model_enable_feed_forward(model);
     model->optimizer = OPTIMIZER_ADAM;
     /* Sample the same training windows even if initialization consumes a different RNG sequence. */
     srand(2);
@@ -344,7 +349,7 @@ static int read_line(const char *label, char *line, int capacity)
     return 1;
 }
 
-static int generate_from_prompt(const char *checkpoint_path)
+static int generate_from_prompt(const char *checkpoint_path, float temperature, int top_k)
 {
     corpus data = {0};
     Model *model = NULL;
@@ -362,12 +367,49 @@ static int generate_from_prompt(const char *checkpoint_path)
     if (result > 0)
     {
         fputs(prompt, stdout);
-        generate(model, &data, prompt, GENERATION_LENGTH, 1.0f, false);
+        generate(model, &data, prompt, GENERATION_LENGTH, temperature, top_k);
         putchar('\n');
     }
 
     model_free(model);
     return EXIT_SUCCESS;
+}
+
+static int generate_command(int argc, char **argv)
+{
+    const char *path = NULL;
+    float temperature = 1.0f;
+    int top_k = 0;
+    for (int i = 0; i < argc; i++)
+    {
+        const char *arg = argv[i];
+        int is_temperature = strcmp(arg, "-t") == 0;
+        if (is_temperature || strcmp(arg, "-k") == 0)
+        {
+            if (++i == argc)
+            {
+                fprintf(stderr, "Missing value for %s.\n", arg);
+                return EXIT_FAILURE;
+            }
+            const char *value = argv[i];
+            int valid = is_temperature
+                ? parse_positive_float(value, &temperature)
+                : parse_int_at_least(value, 0, &top_k);
+            if (!valid)
+            {
+                fprintf(stderr, "Invalid value for %s: %s\n", arg, value);
+                return EXIT_FAILURE;
+            }
+        }
+        else if (arg[0] != '-' && path == NULL)
+            path = arg;
+        else
+        {
+            fprintf(stderr, "Unexpected generate argument: %s\n", arg);
+            return EXIT_FAILURE;
+        }
+    }
+    return generate_from_prompt(path == NULL ? default_model_path : path, temperature, top_k);
 }
 
 static int same_tokenizer(const BpeTokenizer *a, const BpeTokenizer *b)
@@ -432,8 +474,9 @@ static int evaluate_checkpoints(const char *first, const char *second, int valid
         if (!model_eval_losses(models[i], &block, validation ? VALIDATION_WINDOWS : 0, &result))
             goto cleanup;
         int positional = models[i]->architecture != MODEL_ARCH_LEGACY_FLAT;
-        const char *architecture = models[i]->architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS
-            ? "SLM7" : positional ? "SLM6" : "SLM5";
+        const char *architecture = models[i]->architecture == MODEL_ARCH_FEED_FORWARD ? "SLM8"
+            : models[i]->architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS ? "SLM7"
+            : positional ? "SLM6" : "SLM5";
         if (validation)
         {
             printf("%s (%s) | val_loss: %.6f | val_windows: %zu",
@@ -458,7 +501,7 @@ static int evaluate_checkpoints(const char *first, const char *second, int valid
             {
                 srand(1);
                 printf("\n%s\n%s", paths[i], prompts[p]);
-                generate(models[i], &checkpoints[i], prompts[p], COMPARISON_LENGTH, 1.0f, false);
+                generate(models[i], &checkpoints[i], prompts[p], COMPARISON_LENGTH, 1.0f, 0);
                 putchar('\n');
             }
         }
@@ -476,16 +519,18 @@ cleanup:
 static void print_usage(FILE *stream, const char *program)
 {
     fprintf(stream,
-            "Usage: %s [generate [checkpoint] | train [options]\n"
+            "Usage: %s [generate [checkpoint] [-t X] [-k N] | train [options]\n"
             "           | evaluate test <checkpoint>\n"
             "           | evaluate validation <checkpoint> [other_checkpoint]]\n"
             "  generate defaults to %s.\n"
+            "  -t X   Generation temperature, greater than zero (default: 1.0)\n"
+            "  -k N   Generation top-k (default: 0 = full vocabulary, 1 = greedy)\n"
             "  -n NAME  Model name in " MODEL_DIRECTORY "/ (default: %s)\n"
             "           Use ASCII letters, digits, underscores or hyphens (no leading hyphen).\n"
             "  -c N   Context length in tokens (default: %d)\n"
             "  -b N   Windows per batch (default: %d)\n"
             "  -s N   Training steps (default: %d)\n"
-            "  -a A   Architecture: slm5, slm6 or slm7 (default: slm6)\n"
+            "  -a A   Architecture: slm5, slm6, slm7 or slm8 (default: slm6)\n"
             "  -H N   Hidden layer size for slm5 (default: %d)\n"
             "  -i N   Checkpoint interval in steps (default: %d)\n"
             "  -l X   Adam learning rate (default: %g)\n"
@@ -498,7 +543,7 @@ int main(int argc, char **argv)
 {
     srand(1);
     if (argc == 1)
-        return generate_from_prompt(default_model_path);
+        return generate_from_prompt(default_model_path, 1.0f, 0);
 
     if ((argc == 2 && strcmp(argv[1], "-h") == 0) ||
         (argc == 3 && strcmp(argv[2], "-h") == 0 &&
@@ -508,8 +553,8 @@ int main(int argc, char **argv)
         return EXIT_SUCCESS;
     }
 
-    if ((argc == 2 || argc == 3) && strcmp(argv[1], "generate") == 0)
-        return generate_from_prompt(argc == 3 ? argv[2] : default_model_path);
+    if (strcmp(argv[1], "generate") == 0)
+        return generate_command(argc - 2, argv + 2);
 
     if (argc >= 2 && strcmp(argv[1], "train") == 0)
     {

@@ -23,7 +23,14 @@
 #define MODEL_FILE_MARK_LEGACY "SLM5"
 #define MODEL_FILE_MARK_POSITIONAL "SLM6"
 #define MODEL_FILE_MARK_POSITIONAL_EMBEDDINGS "SLM7"
+#define MODEL_FILE_MARK_FEED_FORWARD "SLM8"
 #define MODEL_FILE_MARK_SIZE 4
+
+static int has_position_embeddings(model_architecture architecture)
+{
+    return architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS ||
+           architecture == MODEL_ARCH_FEED_FORWARD;
+}
 
 static int write_matrix(FILE *file, const matrix *m)
 {
@@ -38,6 +45,22 @@ static int read_matrix(FILE *file, matrix *m)
         return 0;
     for (size_t i = 0; i < n; i++)
         if (!isfinite(m->data[i]))
+            return 0;
+    return 1;
+}
+
+static int write_feed_forward(FILE *file, const FeedForward *block)
+{
+    for (int i = 0; i < FF_PARAMETER_COUNT; i++)
+        if (!write_matrix(file, block->parameters[i].value))
+            return 0;
+    return 1;
+}
+
+static int read_feed_forward(FILE *file, FeedForward *block)
+{
+    for (int i = 0; i < FF_PARAMETER_COUNT; i++)
+        if (!read_matrix(file, block->parameters[i].value))
             return 0;
     return 1;
 }
@@ -244,6 +267,8 @@ Model *model_create(int vocab_size, int context_size, int hidden_size)
     model->dPositionEmbeddings = (matrix){0};
     model->mPositionEmbeddings = (matrix){0};
     model->vPositionEmbeddings = (matrix){0};
+    model->feed_forward1 = (FeedForward){0};
+    model->feed_forward2 = (FeedForward){0};
 
     attention_head_create(&model->attention1, context_size);
     attention_head_create(&model->attention2, context_size);
@@ -345,6 +370,8 @@ void model_free(Model *model)
 
     attention_head_free(&model->attention1);
     attention_head_free(&model->attention2);
+    feed_forward_free(&model->feed_forward1);
+    feed_forward_free(&model->feed_forward2);
 
     matrix_release(&model->w1);
     matrix_release(&model->dw1);
@@ -428,13 +455,26 @@ void model_enable_position_embeddings(Model *model)
     model->architecture = MODEL_ARCH_POSITIONAL_EMBEDDINGS;
 }
 
+void model_enable_feed_forward(Model *model)
+{
+    if (model == NULL || model->architecture != MODEL_ARCH_POSITIONAL_EMBEDDINGS)
+    {
+        fprintf(stderr, "model_enable_feed_forward: expected an SLM7 model\n");
+        exit(EXIT_FAILURE);
+    }
+
+    feed_forward_init(&model->feed_forward1, model->context, D);
+    feed_forward_init(&model->feed_forward2, model->context, D);
+    model->architecture = MODEL_ARCH_FEED_FORWARD;
+}
+
 void model_embed_window(const Model *model, const int *ids, matrix *input)
 {
     for (int t = 0; t < model->context; t++)
     {
         size_t row = (size_t)t * D;
         const float *token_embedding = model->E.data + (size_t)ids[t] * D;
-        if (model->architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS)
+        if (has_position_embeddings(model->architecture))
         {
             const float *position_embedding = model->position_embeddings.data + row;
             for (int d = 0; d < D; d++)
@@ -483,8 +523,19 @@ void model_forward_positions(Model *model, const matrix *input_sequence)
     memcpy(model->input_sequence.data, input_sequence->data,
            (size_t)model->context * D * sizeof *model->input_sequence.data);
     attention_forward(&model->attention1, &model->input_sequence, &model->attention1.output);
-    attention_forward(&model->attention2, &model->attention1.output,
-                      &model->attention2.output);
+    matrix *second_attention_input = &model->attention1.output;
+    if (model->architecture == MODEL_ARCH_FEED_FORWARD)
+    {
+        feed_forward_run(&model->feed_forward1, second_attention_input);
+        second_attention_input = model->feed_forward1.output;
+    }
+    attention_forward(&model->attention2, second_attention_input, &model->attention2.output);
+    const matrix *projection_input = &model->attention2.output;
+    if (model->architecture == MODEL_ARCH_FEED_FORWARD)
+    {
+        feed_forward_run(&model->feed_forward2, projection_input);
+        projection_input = model->feed_forward2.output;
+    }
 
     for (int t = 0; t < model->context; t++)
     {
@@ -492,7 +543,7 @@ void model_forward_positions(Model *model, const matrix *input_sequence)
         {
             float logit = model->position_b.data[v];
             for (int d = 0; d < D; d++)
-                logit += model->attention2.output.data[(size_t)t * D + d] *
+                logit += projection_input->data[(size_t)t * D + d] *
                          model->position_w.data[(size_t)d * model->vocab_size + v];
             model->position_logits.data[(size_t)t * model->vocab_size + v] = logit;
         }
@@ -554,8 +605,13 @@ static void model_zero_position_gradients(Model *model)
     matrix_fill(&model->position_dw, 0.0f);
     matrix_fill(&model->position_db, 0.0f);
     matrix_fill(&model->dE, 0.0f);
-    if (model->architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS)
+    if (has_position_embeddings(model->architecture))
         matrix_fill(&model->dPositionEmbeddings, 0.0f);
+    if (model->architecture == MODEL_ARCH_FEED_FORWARD)
+    {
+        feed_forward_zero_gradients(&model->feed_forward1);
+        feed_forward_zero_gradients(&model->feed_forward2);
+    }
     attention_zero_gradients(&model->attention1);
     attention_zero_gradients(&model->attention2);
 }
@@ -569,6 +625,9 @@ static int model_accumulate_position_gradients(Model *model, const matrix *input
     if (!model_position_losses(model, target_ids, losses))
         return 0;
 
+    int with_feed_forward = model->architecture == MODEL_ARCH_FEED_FORWARD;
+    const matrix *projection_input = with_feed_forward
+        ? model->feed_forward2.output : &model->attention2.output;
     matrix_fill(&model->dinput_sequence, 0.0f);
     for (int t = 0; t < model->context; t++)
     {
@@ -582,7 +641,7 @@ static int model_accumulate_position_gradients(Model *model, const matrix *input
             for (int d = 0; d < D; d++)
             {
                 model->position_dw.data[(size_t)d * model->vocab_size + v] +=
-                    model->attention2.output.data[(size_t)t * D + d] * dz;
+                    projection_input->data[(size_t)t * D + d] * dz;
                 model->dinput_sequence.data[(size_t)t * D + d] +=
                     model->position_w.data[(size_t)d * model->vocab_size + v] * dz;
             }
@@ -590,8 +649,18 @@ static int model_accumulate_position_gradients(Model *model, const matrix *input
         *loss_sum += losses[t];
     }
 
-    attention_backward(&model->attention2, &model->attention1.output,
-                       &model->dinput_sequence, &model->dx_sequence);
+    if (with_feed_forward)
+    {
+        feed_forward_backward(&model->feed_forward2, &model->attention2.output,
+                              &model->dinput_sequence, &model->dx_sequence);
+        attention_backward(&model->attention2, model->feed_forward1.output,
+                           &model->dx_sequence, &model->dinput_sequence);
+        feed_forward_backward(&model->feed_forward1, &model->attention1.output,
+                              &model->dinput_sequence, &model->dx_sequence);
+    }
+    else
+        attention_backward(&model->attention2, &model->attention1.output,
+                           &model->dinput_sequence, &model->dx_sequence);
     attention_backward(&model->attention1, &model->input_sequence,
                        &model->dx_sequence, &model->dinput_sequence);
     for (int t = 0; t < model->context; t++)
@@ -601,12 +670,23 @@ static int model_accumulate_position_gradients(Model *model, const matrix *input
         {
             model->dE.data[(size_t)id * D + d] +=
                 model->dinput_sequence.data[(size_t)t * D + d];
-            if (model->architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS)
+            if (has_position_embeddings(model->architecture))
                 model->dPositionEmbeddings.data[(size_t)t * D + d] +=
                     model->dinput_sequence.data[(size_t)t * D + d];
         }
     }
     return 1;
+}
+
+static void update_feed_forward(FeedForward *block, float learning_rate,
+                                size_t divisor, unsigned long long step, optimizer_kind optimizer)
+{
+    for (int i = 0; i < FF_PARAMETER_COUNT; i++)
+    {
+        FeedForwardParameter *p = &block->parameters[i];
+        update_parameter(p->value, p->gradient, p->first_moment, p->second_moment,
+                         learning_rate, divisor, step, optimizer);
+    }
 }
 
 static void model_apply_position_descent(Model *model, float learning_rate,
@@ -624,10 +704,15 @@ static void model_apply_position_descent(Model *model, float learning_rate,
                      learning_rate, divisor, step, model->optimizer);
     update_parameter(&model->E, &model->dE, &model->mE, &model->vE,
                      learning_rate, divisor, step, model->optimizer);
-    if (model->architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS)
+    if (has_position_embeddings(model->architecture))
         update_parameter(&model->position_embeddings, &model->dPositionEmbeddings,
                          &model->mPositionEmbeddings, &model->vPositionEmbeddings,
                          learning_rate, divisor, step, model->optimizer);
+    if (model->architecture == MODEL_ARCH_FEED_FORWARD)
+    {
+        update_feed_forward(&model->feed_forward1, learning_rate, divisor, step, model->optimizer);
+        update_feed_forward(&model->feed_forward2, learning_rate, divisor, step, model->optimizer);
+    }
 
     update_parameter(&model->attention1.Wq, &model->attention1.dWq,
                      &model->mWq1, &model->vWq1, learning_rate, divisor, step, model->optimizer);
@@ -1033,9 +1118,14 @@ static int checkpoint_size_matches(FILE *file, const int32_t dims[3],
     uint64_t model_weights = architecture == MODEL_ARCH_LEGACY_FLAT
         ? c * D * h + h + h * v + v
         : D * v + v;
-    uint64_t position_embeddings = architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS
+    uint64_t position_embeddings = has_position_embeddings(architecture)
         ? c * D : 0;
     uint64_t floats = v * D + attention_weights + model_weights + position_embeddings;
+    if (architecture == MODEL_ARCH_FEED_FORWARD)
+    {
+        uint64_t ff_hidden = FF_EXPANSION * D;
+        floats += 2 * (2 * D * ff_hidden + ff_hidden + D);
+    }
     uint64_t expected = MODEL_FILE_MARK_SIZE + 3 * sizeof(int32_t) +
                         (v - BPE_BASE_VOCAB_SIZE) * 2 * sizeof(int32_t) +
                         floats * sizeof(float);
@@ -1159,10 +1249,22 @@ int model_save(const Model *model, const corpus *data, const char *path)
         return 0;
     }
 
-    if (model->architecture != MODEL_ARCH_POSITIONAL &&
-        model->architecture != MODEL_ARCH_POSITIONAL_EMBEDDINGS &&
-        model->architecture != MODEL_ARCH_LEGACY_FLAT)
+    const char *mark;
+    switch (model->architecture)
     {
+    case MODEL_ARCH_LEGACY_FLAT:
+        mark = MODEL_FILE_MARK_LEGACY;
+        break;
+    case MODEL_ARCH_POSITIONAL:
+        mark = MODEL_FILE_MARK_POSITIONAL;
+        break;
+    case MODEL_ARCH_POSITIONAL_EMBEDDINGS:
+        mark = MODEL_FILE_MARK_POSITIONAL_EMBEDDINGS;
+        break;
+    case MODEL_ARCH_FEED_FORWARD:
+        mark = MODEL_FILE_MARK_FEED_FORWARD;
+        break;
+    default:
         fclose(file);
         remove(temporary_path);
         free(temporary_path);
@@ -1170,21 +1272,17 @@ int model_save(const Model *model, const corpus *data, const char *path)
         return 0;
     }
 
-    const char *mark = model->architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS
-        ? MODEL_FILE_MARK_POSITIONAL_EMBEDDINGS
-        : model->architecture == MODEL_ARCH_POSITIONAL
-            ? MODEL_FILE_MARK_POSITIONAL : MODEL_FILE_MARK_LEGACY;
-    if (model->architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS &&
+    if (has_position_embeddings(model->architecture) &&
         (model->position_embeddings.data == NULL || model->position_embeddings.rows != model->context ||
          model->position_embeddings.cols != D))
     {
         fclose(file);
         remove(temporary_path);
         free(temporary_path);
-        fprintf(stderr, "model_save: SLM7 position embeddings are missing or have invalid dimensions\n");
+        fprintf(stderr, "model_save: position embeddings are missing or have invalid dimensions\n");
         return 0;
     }
-    /* SLM6/SLM7 store the shared position projection; SLM7 also stores P. */
+    /* SLM8 appends the two feed-forward blocks to the SLM7 payload. */
     int ok = fwrite(mark, 1, MODEL_FILE_MARK_SIZE, file) == MODEL_FILE_MARK_SIZE
         && fwrite(dims, sizeof *dims, 3, file) == 3
         && write_merges(file, &data->bpe)
@@ -1197,8 +1295,11 @@ int model_save(const Model *model, const corpus *data, const char *path)
     else if (ok)
         ok = write_matrix(file, &model->w1) && write_matrix(file, &model->b1) &&
              write_matrix(file, &model->w2) && write_matrix(file, &model->b2);
-    if (ok && model->architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS)
+    if (ok && has_position_embeddings(model->architecture))
         ok = write_matrix(file, &model->position_embeddings);
+    if (ok && model->architecture == MODEL_ARCH_FEED_FORWARD)
+        ok = write_feed_forward(file, &model->feed_forward1) &&
+             write_feed_forward(file, &model->feed_forward2);
 
     if (fclose(file) != 0)
         ok = 0;
@@ -1258,6 +1359,9 @@ void model_load(const char *path, Model **model, corpus *data)
              memcmp(mark, MODEL_FILE_MARK_POSITIONAL_EMBEDDINGS, sizeof mark) == 0)
         architecture = MODEL_ARCH_POSITIONAL_EMBEDDINGS;
     else if (mark_length == sizeof mark &&
+             memcmp(mark, MODEL_FILE_MARK_FEED_FORWARD, sizeof mark) == 0)
+        architecture = MODEL_ARCH_FEED_FORWARD;
+    else if (mark_length == sizeof mark &&
              memcmp(mark, MODEL_FILE_MARK_LEGACY, sizeof mark) == 0)
         architecture = MODEL_ARCH_LEGACY_FLAT;
     else
@@ -1288,10 +1392,12 @@ void model_load(const char *path, Model **model, corpus *data)
     }
 
     Model *new_model = model_create(dims[0], dims[1], dims[2]);
-    if (architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS)
+    if (has_position_embeddings(architecture))
         model_enable_position_embeddings(new_model);
     else
         new_model->architecture = architecture;
+    if (architecture == MODEL_ARCH_FEED_FORWARD)
+        model_enable_feed_forward(new_model);
     int ok = read_matrix(file, &new_model->E)
         && read_attention(file, &new_model->attention1)
         && read_attention(file, &new_model->attention2);
@@ -1301,8 +1407,11 @@ void model_load(const char *path, Model **model, corpus *data)
     else if (ok)
         ok = read_matrix(file, &new_model->w1) && read_matrix(file, &new_model->b1) &&
              read_matrix(file, &new_model->w2) && read_matrix(file, &new_model->b2);
-    if (ok && architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS)
+    if (ok && has_position_embeddings(architecture))
         ok = read_matrix(file, &new_model->position_embeddings);
+    if (ok && architecture == MODEL_ARCH_FEED_FORWARD)
+        ok = read_feed_forward(file, &new_model->feed_forward1) &&
+             read_feed_forward(file, &new_model->feed_forward2);
     ok = ok && fgetc(file) == EOF && !ferror(file);
 
     if (fclose(file) != 0)

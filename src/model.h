@@ -3,13 +3,15 @@
 
 #include "matrices.h"
 #include "attention.h"
+#include "feed_forward.h"
 #include "vocab.h"
 
 typedef enum { OPTIMIZER_SGD, OPTIMIZER_ADAM } optimizer_kind;
 typedef enum {
     MODEL_ARCH_LEGACY_FLAT,
     MODEL_ARCH_POSITIONAL,
-    MODEL_ARCH_POSITIONAL_EMBEDDINGS
+    MODEL_ARCH_POSITIONAL_EMBEDDINGS,
+    MODEL_ARCH_FEED_FORWARD
 } model_architecture;
 
 typedef struct {
@@ -17,7 +19,7 @@ typedef struct {
     int context;      /* C */
     int hidden;       /* H */
     optimizer_kind optimizer;
-    model_architecture architecture; /* Selects SLM5, SLM6 or SLM7 behavior. */
+    model_architecture architecture;
     unsigned long long adam_step;
     attention_head attention1;
     attention_head attention2;
@@ -78,15 +80,18 @@ typedef struct {
     matrix position_logits; /* (C, V) */
     matrix position_probs; /* (C, V), softmax independently by row */
     matrix mPositionW, vPositionW, mPositionB, vPositionB;
-    matrix position_embeddings; /* (C, D), allocated for SLM7. */
+    matrix position_embeddings; /* (C, D), allocated for SLM7 and SLM8. */
     matrix dPositionEmbeddings;
     matrix mPositionEmbeddings, vPositionEmbeddings;
+    FeedForward feed_forward1, feed_forward2;
 } Model;
 
 Model* model_create(int vocab_size, int context_size, int hidden_size);
 void model_free(Model* model);
 /* Enable SLM7's learned position vectors on a newly created model. */
 void model_enable_position_embeddings(Model *model);
+/* Add the two SLM8 blocks to a model with learned position embeddings. */
+void model_enable_feed_forward(Model *model);
 /* Copy one embedding row per token ID into a buffer of C * E.cols floats. */
 void model_embed_window(const Model *model, const int *ids, matrix *input);
 void model_forward(Model* model, matrix* input);
@@ -115,7 +120,7 @@ int model_eval_losses(Model *model, const corpus *data, size_t max_windows,
 int model_eval_loss(Model *model, const corpus *data, size_t max_windows,
                     double *mean_loss, size_t *windows_evaluated);
 int model_save(const Model *model, const corpus *data, const char *path);
-/* Loads SLM5 with its legacy classifier or SLM6 with the positional projection.
+/* Loads SLM5 through SLM8.
  * On success, initializes an empty corpus with the checkpoint tokenizer. */
 void model_load(const char *path, Model **model, corpus *data);
 

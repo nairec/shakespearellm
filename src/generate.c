@@ -1,8 +1,8 @@
 #include "generate.h"
-#include "activations.h"
 #include "matrices.h"
 #include "model.h"
 #include "vocab.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,8 +11,80 @@
 #include <io.h>
 #endif
 
+typedef struct {
+    int id;
+    float logit;
+} TokenCandidate;
+
+static int compare_candidates(const void *left, const void *right)
+{
+    const TokenCandidate *a = left;
+    const TokenCandidate *b = right;
+    if (a->logit != b->logit)
+        return a->logit > b->logit ? -1 : 1;
+    return a->id - b->id;
+}
+
+static int select_token(const float *logits, const float *probabilities, int vocab_size,
+                        float temperature, int top_k)
+{
+    int best = 0;
+    for (int id = 0; id < vocab_size; id++)
+    {
+        if (!isfinite(logits[id]))
+            return -1;
+        if (logits[id] > logits[best])
+            best = id;
+    }
+    if (top_k == 1)
+        return best;
+
+    double r = (double)rand() / ((double)RAND_MAX + 1.0);
+    if (top_k >= vocab_size)
+        top_k = 0;
+    if (top_k == 0 && temperature == 1.0f)
+    {
+        double cumulative = 0.0;
+        for (int id = 0; id < vocab_size; id++)
+        {
+            cumulative += probabilities[id];
+            if (cumulative > r)
+                return id;
+        }
+        return best;
+    }
+
+    TokenCandidate candidates[BPE_MAX_VOCAB_SIZE];
+    if (top_k > 0)
+    {
+        for (int id = 0; id < vocab_size; id++)
+            candidates[id] = (TokenCandidate){id, logits[id]};
+        qsort(candidates, (size_t)vocab_size, sizeof candidates[0], compare_candidates);
+    }
+
+    int count = top_k > 0 ? top_k : vocab_size;
+    double weights[BPE_MAX_VOCAB_SIZE];
+    double total = 0.0;
+    for (int i = 0; i < count; i++)
+    {
+        float logit = top_k > 0 ? candidates[i].logit : logits[i];
+        weights[i] = exp(((double)logit - logits[best]) / temperature);
+        total += weights[i];
+    }
+
+    double threshold = r * total;
+    double cumulative = 0.0;
+    for (int i = 0; i < count; i++)
+    {
+        cumulative += weights[i];
+        if (cumulative > threshold)
+            return top_k > 0 ? candidates[i].id : i;
+    }
+    return best;
+}
+
 void generate_to_stream(Model *model, const corpus *data, const char *prompt,
-                        int n_tokens, float temperature, bool greedy, FILE *out)
+                        int n_tokens, float temperature, int top_k, FILE *out)
 {
     if (model == NULL)
     {
@@ -35,12 +107,14 @@ void generate_to_stream(Model *model, const corpus *data, const char *prompt,
         return;
     }
 
-    if (temperature <= 0.0f) {
-        fprintf(stderr, "generate: temperature must be positive\n");
+    if (!isfinite(temperature) || temperature <= 0.0f || top_k < 0)
+    {
+        fprintf(stderr, "generate: expected a positive finite temperature and nonnegative top-k\n");
         return;
     }
 
-    if (model->vocab_size != BPE_BASE_VOCAB_SIZE + data->bpe.merge_count)
+    if (model->vocab_size < BPE_BASE_VOCAB_SIZE || model->vocab_size > BPE_MAX_VOCAB_SIZE ||
+        data->bpe.merge_count != model->vocab_size - BPE_BASE_VOCAB_SIZE)
     {
         fprintf(stderr, "generate: incompatible BPE vocabulary\n");
         return;
@@ -66,7 +140,6 @@ void generate_to_stream(Model *model, const corpus *data, const char *prompt,
     free(prompt_ids);
 
     matrix *input_vects = matrix_create(model->context, model->E.cols);
-    matrix *logits_scaled = matrix_create(1, model->vocab_size);
 
 #ifdef _WIN32
     int stdout_mode = -1;
@@ -78,6 +151,7 @@ void generate_to_stream(Model *model, const corpus *data, const char *prompt,
 #endif
     for (int i = 0; i < n_tokens; i++)
     {
+        /* Rebuild embeddings so shifted tokens use their new window positions. */
         model_embed_window(model, ids, input_vects);
         const float *next_token_probs;
         const float *next_token_logits;
@@ -95,42 +169,12 @@ void generate_to_stream(Model *model, const corpus *data, const char *prompt,
             next_token_logits = model->z2.data;
         }
 
-        // If greedy mode is activated, highest probability logit is taken as next character
-        // If not, a random number is sampled and the logit with the highest accumulated probability is chosen
-        int best = 0;
-        if (greedy)
+        int best = select_token(next_token_logits, next_token_probs, model->vocab_size,
+                                temperature, top_k);
+        if (best < 0)
         {
-            for (int id = 1; id < model->vocab_size; id++)
-            {
-                if (next_token_probs[id] > next_token_probs[best])
-                    best = id;
-            }
-        } else 
-        {
-           
-            if (temperature != 1.0f) // Skips activations scaling if temp == 1
-            {
-                memcpy(logits_scaled->data, next_token_logits,
-                       (size_t)model->vocab_size * sizeof *logits_scaled->data);
-                for (int id = 0; id < model->vocab_size; id++)
-                    logits_scaled->data[id] /= temperature;
-                activations_softmax(logits_scaled, logits_scaled);
-                next_token_probs = logits_scaled->data;
-            }
-
-
-            float r = (float)rand() / ((float)RAND_MAX + 1.0f);
-            float acc = 0.0f;
-            best = model->vocab_size - 1;
-            for (int id = 0; id < model->vocab_size; id++)
-            {
-                acc += next_token_probs[id];
-                if (acc > r)
-                {
-                    best = id;
-                    break;
-                }
-            }
+            fprintf(stderr, "generate: nonfinite logits\n");
+            break;
         }
 
         unsigned char bytes[BPE_MAX_TOKEN_BYTES];
@@ -151,11 +195,10 @@ void generate_to_stream(Model *model, const corpus *data, const char *prompt,
     }
 #endif
     matrix_free(input_vects);
-    matrix_free(logits_scaled);
 }
 
 void generate(Model *model, const corpus *data, const char *prompt, int n_tokens,
-              float temperature, bool greedy)
+              float temperature, int top_k)
 {
-    generate_to_stream(model, data, prompt, n_tokens, temperature, greedy, stdout);
+    generate_to_stream(model, data, prompt, n_tokens, temperature, top_k, stdout);
 }

@@ -114,7 +114,7 @@ int main(int argc, char **argv)
            isfinite(mean_loss) ? "finita" : "no finita");
 
     printf("Generación desde \"%s\": ", prompt);
-    generate(model, &toy, prompt, 12, 1.0f, true);
+    generate(model, &toy, prompt, 12, 1.0f, 1);
     putchar('\n');
 
     matrix_free(input);
