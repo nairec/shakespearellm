@@ -27,6 +27,8 @@ typedef struct {
     optimizer_kind optimizer;
     model_architecture architecture;
     unsigned long long adam_step;
+    unsigned long long training_step;
+    float dropout;
     attention_head attention1;
     attention_head attention2;
     matrix w1;        /* (C*D, H) */

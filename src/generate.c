@@ -42,7 +42,7 @@ static int select_token(const float *logits, const float *probabilities, int voc
     double r = (double)rand() / ((double)RAND_MAX + 1.0);
     if (top_k >= vocab_size)
         top_k = 0;
-    if (top_k == 0 && temperature == 1.0f)
+    if (top_k == 0 && temperature == 1.0f && probabilities != NULL)
     {
         double cumulative = 0.0;
         for (int id = 0; id < vocab_size; id++)
@@ -83,41 +83,42 @@ static int select_token(const float *logits, const float *probabilities, int voc
     return best;
 }
 
-void generate_to_stream(Model *model, const corpus *data, const char *prompt,
-                        int n_tokens, float temperature, int top_k, FILE *out)
+int generate_with_predictor(Model *model, const corpus *data, const char *prompt,
+                            int n_tokens, float temperature, int top_k, FILE *out,
+                            GeneratePredictor predict, void *state)
 {
     if (model == NULL)
     {
         fprintf(stderr, "generate: model is null\n");
-        return;
+        return 0;
     }
     if (data == NULL)
     {
         fprintf(stderr, "generate: corpus is null\n");
-        return;
+        return 0;
     }
     if (prompt == NULL)
     {
         fprintf(stderr, "generate: prompt is null\n");
-        return;
+        return 0;
     }
     if (out == NULL)
     {
         fprintf(stderr, "generate: output stream is null\n");
-        return;
+        return 0;
     }
 
     if (!isfinite(temperature) || temperature <= 0.0f || top_k < 0)
     {
         fprintf(stderr, "generate: expected a positive finite temperature and nonnegative top-k\n");
-        return;
+        return 0;
     }
 
     if (model->vocab_size < BPE_BASE_VOCAB_SIZE || model->vocab_size > BPE_MAX_VOCAB_SIZE ||
         data->bpe.merge_count != model->vocab_size - BPE_BASE_VOCAB_SIZE)
     {
         fprintf(stderr, "generate: incompatible BPE vocabulary\n");
-        return;
+        return 0;
     }
 
     int *prompt_ids;
@@ -126,7 +127,7 @@ void generate_to_stream(Model *model, const corpus *data, const char *prompt,
                     &prompt_ids, &prompt_count))
     {
         fprintf(stderr, "generate: could not encode prompt\n");
-        return;
+        return 0;
     }
 
     size_t context = (size_t)model->context;
@@ -139,7 +140,9 @@ void generate_to_stream(Model *model, const corpus *data, const char *prompt,
         memcpy(ids + pad, prompt_ids + prompt_count - copy, copy * sizeof *ids);
     free(prompt_ids);
 
-    matrix *input_vects = matrix_create(model->context, model->E.cols);
+    matrix *input_vects = predict == NULL ? matrix_create(model->context, model->E.cols) : NULL;
+    float predicted_logits[BPE_MAX_VOCAB_SIZE];
+    int ok = 1;
 
 #ifdef _WIN32
     int stdout_mode = -1;
@@ -151,22 +154,34 @@ void generate_to_stream(Model *model, const corpus *data, const char *prompt,
 #endif
     for (int i = 0; i < n_tokens; i++)
     {
-        /* Rebuild embeddings so shifted tokens use their new window positions. */
-        model_embed_window(model, ids, input_vects);
-        const float *next_token_probs;
+        const float *next_token_probs = NULL;
         const float *next_token_logits;
-        if (model->architecture != MODEL_ARCH_LEGACY_FLAT)
+        if (predict != NULL)
         {
-            model_forward_positions(model, input_vects);
-            size_t last_row = (context - 1) * (size_t)model->vocab_size;
-            next_token_probs = model->position_probs.data + last_row;
-            next_token_logits = model->position_logits.data + last_row;
+            if (!predict(state, ids, predicted_logits))
+            {
+                ok = 0;
+                break;
+            }
+            next_token_logits = predicted_logits;
         }
         else
         {
-            model_forward(model, input_vects);
-            next_token_probs = model->probs.data;
-            next_token_logits = model->z2.data;
+            /* Rebuild embeddings so shifted tokens use their new window positions. */
+            model_embed_window(model, ids, input_vects);
+            if (model->architecture != MODEL_ARCH_LEGACY_FLAT)
+            {
+                model_forward_positions(model, input_vects);
+                size_t last_row = (context - 1) * (size_t)model->vocab_size;
+                next_token_probs = model->position_probs.data + last_row;
+                next_token_logits = model->position_logits.data + last_row;
+            }
+            else
+            {
+                model_forward(model, input_vects);
+                next_token_probs = model->probs.data;
+                next_token_logits = model->z2.data;
+            }
         }
 
         int best = select_token(next_token_logits, next_token_probs, model->vocab_size,
@@ -174,6 +189,7 @@ void generate_to_stream(Model *model, const corpus *data, const char *prompt,
         if (best < 0)
         {
             fprintf(stderr, "generate: nonfinite logits\n");
+            ok = 0;
             break;
         }
 
@@ -182,6 +198,7 @@ void generate_to_stream(Model *model, const corpus *data, const char *prompt,
         if (length == 0 || fwrite(bytes, 1, length, out) != length)
         {
             fprintf(stderr, "generate: could not write token %d\n", best);
+            ok = 0;
             break;
         }
         memmove(ids, ids + 1, (context - 1) * sizeof *ids);
@@ -194,7 +211,15 @@ void generate_to_stream(Model *model, const corpus *data, const char *prompt,
         _setmode(_fileno(out), stdout_mode);
     }
 #endif
-    matrix_free(input_vects);
+    if (input_vects != NULL)
+        matrix_free(input_vects);
+    return ok;
+}
+
+void generate_to_stream(Model *model, const corpus *data, const char *prompt,
+                        int n_tokens, float temperature, int top_k, FILE *out)
+{
+    generate_with_predictor(model, data, prompt, n_tokens, temperature, top_k, out, NULL, NULL);
 }
 
 void generate(Model *model, const corpus *data, const char *prompt, int n_tokens,

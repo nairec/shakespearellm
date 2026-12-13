@@ -1,4 +1,5 @@
 #include "feed_forward.h"
+#include "dropout.h"
 
 #include <math.h>
 #include <string.h>
@@ -42,12 +43,19 @@ void feed_forward_free(FeedForward *block)
 
 void feed_forward_run(FeedForward *block, const matrix *input)
 {
+    feed_forward_run_with_dropout(block, input, 0.0f, 0);
+}
+
+void feed_forward_run_with_dropout(FeedForward *block, const matrix *input,
+                                   float dropout, uint32_t key)
+{
     const matrix *w1 = block->parameters[FF_W1].value;
     const matrix *b1 = block->parameters[FF_B1].value;
     const matrix *w2 = block->parameters[FF_W2].value;
     const matrix *b2 = block->parameters[FF_B2].value;
     int width = input->cols;
     int hidden = w1->cols;
+    block->hidden_gradient_scale = 1.0f / (1.0f - dropout);
 
     for (int t = 0; t < input->rows; t++)
     {
@@ -59,8 +67,11 @@ void feed_forward_run(FeedForward *block, const matrix *input)
             for (int k = 0; k < hidden; k++)
                 h[k] += x[d] * w1->data[(size_t)d * hidden + k];
         for (int k = 0; k < hidden; k++)
-            if (h[k] < 0.0f)
+            if (h[k] < 0.0f || (dropout > 0.0f &&
+                !dropout_keep(key, (uint32_t)((size_t)t * hidden + k), dropout)))
                 h[k] = 0.0f;
+            else if (dropout > 0.0f)
+                h[k] *= block->hidden_gradient_scale;
         memcpy(y, b2->data, (size_t)width * sizeof *y);
         for (int k = 0; k < hidden; k++)
             for (int d = 0; d < width; d++)
@@ -112,6 +123,7 @@ void feed_forward_backward(FeedForward *block, const matrix *input,
                 dw2[w2_row + d] += h[k] * dy[d];
                 dz += w2->data[w2_row + d] * dy[d];
             }
+            dz *= block->hidden_gradient_scale;
             db1[k] += dz;
             for (int d = 0; d < width; d++)
             {

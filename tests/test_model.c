@@ -1195,7 +1195,7 @@ static float max_matrix_difference(const matrix *a, const matrix *b)
     return difference;
 }
 
-static void test_parallel_training(int multi_head)
+static void test_parallel_training(int multi_head, float dropout)
 {
     int tokens[] = {'t', 'o', ' ', 'b', 'e', ' ', 'o', 'r', ' ', 'n', 'o', 't'};
     corpus data = {.token_ids = tokens, .token_count = sizeof tokens / sizeof tokens[0]};
@@ -1209,6 +1209,7 @@ static void test_parallel_training(int multi_head)
         if (multi_head)
             model_enable_multi_head(models[i], MODEL_SLM9_BLOCKS);
         models[i]->optimizer = OPTIMIZER_ADAM;
+        models[i]->dropout = dropout;
     }
 
     /* Seven windows exercise an uneven split among the four workers. */
@@ -1521,8 +1522,8 @@ int main(void)
     test_feed_forward_model(MODEL_SLM8_WIDTH, MODEL_SLM9_BLOCKS);
     test_feed_forward_model(MODEL_SLMX_WIDTH, MODEL_SLM9_BLOCKS);
 #ifdef _OPENMP
-    test_parallel_training(0);
-    test_parallel_training(1);
+    test_parallel_training(0, 0.0f);
+    test_parallel_training(1, 0.1f);
 #endif
     test_create_and_forward();
     test_position_forward_is_causal();

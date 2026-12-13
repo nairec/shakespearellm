@@ -43,6 +43,10 @@ typedef struct {
     int use_cuda;
     int steps;
     int checkpoint_interval;
+    int save_best;
+    int patience;
+    float min_delta;
+    float dropout;
     float learning_rate;
 } train_options;
 
@@ -57,15 +61,20 @@ static int parse_int_at_least(const char *text, int minimum, int *result)
     return 1;
 }
 
-static int parse_positive_float(const char *text, float *result)
+static int parse_nonnegative_float(const char *text, float *result)
 {
     char *end;
     errno = 0;
     float value = strtof(text, &end);
-    if (errno == ERANGE || end == text || *end != '\0' || !isfinite(value) || value <= 0.0f)
+    if (errno == ERANGE || end == text || *end != '\0' || !isfinite(value) || value < 0.0f)
         return 0;
     *result = value;
     return 1;
+}
+
+static int parse_positive_float(const char *text, float *result)
+{
+    return parse_nonnegative_float(text, result) && *result > 0.0f;
 }
 
 static int parse_train_options(int argc, char **argv, train_options *options)
@@ -76,6 +85,10 @@ static int parse_train_options(int argc, char **argv, train_options *options)
         int is_name = strcmp(flag, "-n") == 0;
         int is_architecture = strcmp(flag, "-a") == 0;
         int is_device = strcmp(flag, "--device") == 0;
+        int is_save_best = strcmp(flag, "--save-best") == 0;
+        int is_patience = strcmp(flag, "--patience") == 0;
+        int is_min_delta = strcmp(flag, "--min-delta") == 0;
+        int is_dropout = strcmp(flag, "--dropout") == 0;
         int *field = NULL;
         if (strcmp(flag, "-c") == 0)
             field = &options->context;
@@ -89,7 +102,8 @@ static int parse_train_options(int argc, char **argv, train_options *options)
             field = &options->checkpoint_interval;
         else if (strcmp(flag, "-H") == 0)
             field = &options->legacy_hidden;
-        else if (!is_name && !is_architecture && !is_device && strcmp(flag, "-l") != 0)
+        else if (!is_name && !is_architecture && !is_device && !is_save_best &&
+                 !is_patience && !is_min_delta && !is_dropout && strcmp(flag, "-l") != 0)
         {
             fprintf(stderr, "Unknown option: %s\n", flag);
             return 0;
@@ -134,6 +148,14 @@ static int parse_train_options(int argc, char **argv, train_options *options)
             valid = strcmp(value, "cpu") == 0 || strcmp(value, "cuda") == 0;
             options->use_cuda = strcmp(value, "cuda") == 0;
         }
+        else if (is_save_best)
+            valid = parse_int_at_least(value, 0, &options->save_best) && options->save_best <= 1;
+        else if (is_patience)
+            valid = parse_int_at_least(value, 0, &options->patience);
+        else if (is_min_delta)
+            valid = parse_nonnegative_float(value, &options->min_delta);
+        else if (is_dropout)
+            valid = parse_nonnegative_float(value, &options->dropout) && options->dropout < 1.0f;
         else if (field != NULL)
             valid = parse_int_at_least(value, 1, field);
         else
@@ -152,6 +174,12 @@ static int parse_train_options(int argc, char **argv, train_options *options)
     if (options->use_cuda && (options->architecture != MODEL_ARCH_SLMX || options->workers != 1))
     {
         fprintf(stderr, "--device cuda requires -a slmx; -j controls CPU workers.\n");
+        return 0;
+    }
+    if (options->dropout > 0.0f && options->architecture != MODEL_ARCH_FEED_FORWARD &&
+        options->architecture != MODEL_ARCH_MULTI_HEAD && options->architecture != MODEL_ARCH_SLMX)
+    {
+        fprintf(stderr, "--dropout above 0 requires -a slm8, -a slm9 or -a slmx.\n");
         return 0;
     }
     if (options->workers > 1 && options->architecture != MODEL_ARCH_FEED_FORWARD &&
@@ -187,13 +215,15 @@ static double monotonic_seconds(void)
 
 static int train(const train_options *options)
 {
-    size_t path_capacity = sizeof(MODEL_DIRECTORY "/.bin") + strlen(options->model_name);
+    size_t path_capacity = sizeof(MODEL_DIRECTORY "/.best.bin") + strlen(options->model_name);
     char checkpoint_path[path_capacity];
     char metrics_path[path_capacity];
+    char best_path[path_capacity];
     snprintf(checkpoint_path, sizeof checkpoint_path, MODEL_DIRECTORY "/%s.bin",
              options->model_name);
     snprintf(metrics_path, sizeof metrics_path, MODEL_DIRECTORY "/%s.csv",
              options->model_name);
+    snprintf(best_path, sizeof best_path, MODEL_DIRECTORY "/%s.best.bin", options->model_name);
 
     corpus data = {0};
     corpus_load(dataset_path, &data);
@@ -290,6 +320,7 @@ static int train(const train_options *options)
     if (multi_head)
         model_enable_multi_head(model, MODEL_SLM9_BLOCKS);
     model->optimizer = OPTIMIZER_ADAM;
+    model->dropout = options->dropout;
     int workers = options->workers < options->batch_size ? options->workers : options->batch_size;
     ModelTrainPool *pool = NULL;
     GpuTrainer *gpu = NULL;
@@ -318,6 +349,10 @@ static int train(const train_options *options)
     FILE *metrics = NULL;
     int status = EXIT_SUCCESS;
     int completed = 0;
+    int best_step = 0;
+    int stale_validations = 0;
+    double best_loss = INFINITY;
+    double patience_reference = INFINITY;
     double training_seconds = 0.0;
     while (completed < options->steps)
     {
@@ -354,6 +389,24 @@ static int train(const train_options *options)
             break;
         }
         completed += batches;
+        if (validation.last_position_loss < best_loss)
+        {
+            best_loss = validation.last_position_loss;
+            best_step = completed;
+            if (options->save_best && !model_save(model, &train_data, best_path))
+            {
+                status = EXIT_FAILURE;
+                break;
+            }
+        }
+        if (validation.last_position_loss < patience_reference &&
+            patience_reference - validation.last_position_loss >= (double)options->min_delta)
+        {
+            patience_reference = validation.last_position_loss;
+            stale_validations = 0;
+        }
+        else
+            stale_validations++;
         if (metrics == NULL)
         {
             metrics = fopen(metrics_path, "w");
@@ -384,8 +437,21 @@ static int train(const train_options *options)
             printf(" | validation loss (all positions): %.6f", validation.all_positions_loss);
         printf(" | training time: %.2f s | checkpoint: %s\n", training_seconds, checkpoint_path);
         fflush(stdout);
+        if (options->patience > 0 && stale_validations >= options->patience)
+        {
+            printf("Early stopping at step %d after %d validations without sufficient improvement.\n",
+                   completed, stale_validations);
+            break;
+        }
     }
 
+    if (best_step > 0 && status == EXIT_SUCCESS && (options->save_best || options->patience > 0))
+    {
+        printf("Best validation loss: %.6f at step %d", best_loss, best_step);
+        if (options->save_best)
+            printf(" | checkpoint: %s", best_path);
+        putchar('\n');
+    }
     if (metrics != NULL && fclose(metrics) == EOF && status == EXIT_SUCCESS)
     {
         fprintf(stderr, "Could not close the training metrics file %s.\n", metrics_path);
@@ -420,13 +486,19 @@ static int read_line(const char *label, char *line, int capacity)
     return 1;
 }
 
-static int generate_from_prompt(const char *checkpoint_path, float temperature, int top_k)
+static int generate_from_prompt(const char *checkpoint_path, float temperature, int top_k, int use_cuda)
 {
     corpus data = {0};
     Model *model = NULL;
     model_load(checkpoint_path, &model, &data);
     if (model == NULL)
         return EXIT_FAILURE;
+    GpuTrainer *gpu = use_cuda ? gpu_inference_create(model) : NULL;
+    if (use_cuda && gpu == NULL)
+    {
+        model_free(model);
+        return EXIT_FAILURE;
+    }
 
     char prompt[1024];
     int result;
@@ -435,15 +507,20 @@ static int generate_from_prompt(const char *checkpoint_path, float temperature, 
         result = read_line("Text prompt: ", prompt, sizeof prompt);
     } while (result < 0);
 
+    int status = EXIT_SUCCESS;
     if (result > 0)
     {
         fputs(prompt, stdout);
-        generate(model, &data, prompt, GENERATION_LENGTH, temperature, top_k);
+        GeneratePredictor predict = gpu != NULL ? gpu_predict_last : NULL;
+        if (!generate_with_predictor(model, &data, prompt, GENERATION_LENGTH,
+                                     temperature, top_k, stdout, predict, gpu))
+            status = EXIT_FAILURE;
         putchar('\n');
     }
 
+    gpu_trainer_free(gpu);
     model_free(model);
-    return EXIT_SUCCESS;
+    return status;
 }
 
 static int generate_command(int argc, char **argv)
@@ -451,11 +528,13 @@ static int generate_command(int argc, char **argv)
     const char *path = NULL;
     float temperature = 1.0f;
     int top_k = 0;
+    int use_cuda = 0;
     for (int i = 0; i < argc; i++)
     {
         const char *arg = argv[i];
         int is_temperature = strcmp(arg, "-t") == 0;
-        if (is_temperature || strcmp(arg, "-k") == 0)
+        int is_device = strcmp(arg, "--device") == 0;
+        if (is_temperature || is_device || strcmp(arg, "-k") == 0)
         {
             if (++i == argc)
             {
@@ -463,9 +542,15 @@ static int generate_command(int argc, char **argv)
                 return EXIT_FAILURE;
             }
             const char *value = argv[i];
-            int valid = is_temperature
-                ? parse_positive_float(value, &temperature)
-                : parse_int_at_least(value, 0, &top_k);
+            int valid;
+            if (is_device)
+            {
+                valid = strcmp(value, "cpu") == 0 || strcmp(value, "cuda") == 0;
+                use_cuda = strcmp(value, "cuda") == 0;
+            }
+            else
+                valid = is_temperature ? parse_positive_float(value, &temperature)
+                                       : parse_int_at_least(value, 0, &top_k);
             if (!valid)
             {
                 fprintf(stderr, "Invalid value for %s: %s\n", arg, value);
@@ -480,7 +565,7 @@ static int generate_command(int argc, char **argv)
             return EXIT_FAILURE;
         }
     }
-    return generate_from_prompt(path == NULL ? default_model_path : path, temperature, top_k);
+    return generate_from_prompt(path == NULL ? default_model_path : path, temperature, top_k, use_cuda);
 }
 
 static int same_tokenizer(const BpeTokenizer *a, const BpeTokenizer *b)
@@ -595,7 +680,7 @@ cleanup:
 static void print_usage(FILE *stream, const char *program)
 {
     fprintf(stream,
-            "Usage: %s [generate [checkpoint] [-t X] [-k N] | train [options]\n"
+            "Usage: %s [generate [checkpoint] [--device cpu|cuda] [-t X] [-k N] | train [options]\n"
             "           | evaluate test <checkpoint>\n"
             "           | evaluate validation <checkpoint> [other_checkpoint]]\n"
             "  generate defaults to %s.\n"
@@ -606,7 +691,7 @@ static void print_usage(FILE *stream, const char *program)
             "  -c N   Context length in tokens (default: %d)\n"
             "  -b N   Windows per batch (default: %d)\n"
             "  -j N   Training workers for slm8/slm9/slmx, up to the batch size (default: 1)\n"
-            "  --device cpu|cuda  Training device (default: cpu; CUDA supports slmx)\n"
+            "  --device cpu|cuda  Training or generation device (default: cpu; CUDA supports slmx)\n"
             "  -s N   Training steps (default: %d)\n"
             "  -a A   Architecture: slm5, slm6, slm7, slm8, slm9 or slmx (default: slm6)\n"
             "         New slm8 models use 64-dimensional embeddings.\n"
@@ -614,6 +699,10 @@ static void print_usage(FILE *stream, const char *program)
             "         Both train with six blocks and six heads per block.\n"
             "  -H N   Hidden layer size for slm5 (default: %d)\n"
             "  -i N   Checkpoint interval in steps (default: %d)\n"
+            "  --save-best 0|1  Save <name>.best.bin on lower val_loss (default: 0)\n"
+            "  --patience N     Stop after N validations without improvement (default: 0 = off)\n"
+            "  --min-delta X    Minimum loss decrease to reset patience (default: 0)\n"
+            "  --dropout P      Feed-forward dropout for slm8/slm9/slmx, 0 <= P < 1 (default: 0)\n"
             "  -l X   Adam learning rate (default: %g)\n"
             "  -h     Show this help\n",
             program, default_model_path, DEFAULT_MODEL_NAME, DEFAULT_CONTEXT, BATCH_SIZE, DEFAULT_STEPS,
@@ -624,7 +713,7 @@ int main(int argc, char **argv)
 {
     srand(1);
     if (argc == 1)
-        return generate_from_prompt(default_model_path, 1.0f, 0);
+        return generate_from_prompt(default_model_path, 1.0f, 0, 0);
 
     if ((argc == 2 && strcmp(argv[1], "-h") == 0) ||
         (argc == 3 && strcmp(argv[2], "-h") == 0 &&

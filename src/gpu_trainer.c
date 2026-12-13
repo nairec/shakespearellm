@@ -36,18 +36,19 @@ void gpu_trainer_free(GpuTrainer *trainer)
     free(trainer);
 }
 
-GpuTrainer *gpu_trainer_create(Model *model, int batch_size)
+static GpuTrainer *gpu_create(Model *model, int batch_size, int inference_only)
 {
 #ifndef _WIN32
     (void)model;
     (void)batch_size;
+    (void)inference_only;
     fprintf(stderr, "The CUDA DLL is currently supported on Windows.\n");
     return NULL;
 #else
     if (model == NULL || model->architecture != MODEL_ARCH_SLMX || batch_size < 1 ||
         (size_t)batch_size > SIZE_MAX / sizeof(int) / (size_t)model->context)
     {
-        fprintf(stderr, "CUDA training requires SLMX and a valid batch size.\n");
+        fprintf(stderr, "CUDA requires an SLMX checkpoint or model and a valid batch size.\n");
         return NULL;
     }
 
@@ -93,13 +94,16 @@ GpuTrainer *gpu_trainer_create(Model *model, int batch_size)
     }
     for (int i = 0; i < SLMX_CUDA_PARAMETERS; i++)
         trainer->parameters[i] = (SlmxCudaParameter){views[i]->data, (size_t)views[i]->rows * views[i]->cols};
-    trainer->config = (SlmxCudaConfig){model->context, model->vocab_size, batch_size};
+    trainer->config = (SlmxCudaConfig){model->context, model->vocab_size, batch_size,
+                                      inference_only ? 0.0f : model->dropout, inference_only};
     trainer->state = trainer->api->create(trainer->config, trainer->parameters, error, sizeof error);
     if (trainer->state == NULL)
     {
         fprintf(stderr, "Could not initialize CUDA: %s\n", error);
         goto failed;
     }
+    if (inference_only)
+        return trainer;
     size_t entries = (size_t)model->context * batch_size;
     trainer->inputs = malloc(entries * sizeof *trainer->inputs);
     trainer->targets = malloc(entries * sizeof *trainer->targets);
@@ -114,6 +118,26 @@ failed:
     gpu_trainer_free(trainer);
     return NULL;
 #endif
+}
+
+GpuTrainer *gpu_trainer_create(Model *model, int batch_size)
+{
+    return gpu_create(model, batch_size, 0);
+}
+
+GpuTrainer *gpu_inference_create(Model *model)
+{
+    return gpu_create(model, 1, 1);
+}
+
+int gpu_predict_last(void *state, const int *inputs, float *logits)
+{
+    GpuTrainer *trainer = state;
+    char error[512] = "unknown CUDA error";
+    if (trainer->api->predict_last(trainer->state, inputs, logits, error, sizeof error))
+        return 1;
+    fprintf(stderr, "CUDA inference failed: %s\n", error);
+    return 0;
 }
 
 int gpu_trainer_batch(GpuTrainer *trainer, const int *inputs, const int *targets,

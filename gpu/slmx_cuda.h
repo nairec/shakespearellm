@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-enum { SLMX_CUDA_ABI = 1, SLMX_CUDA_BLOCKS = 6, SLMX_CUDA_HEADS = 6,
+enum { SLMX_CUDA_ABI = 3, SLMX_CUDA_BLOCKS = 6, SLMX_CUDA_HEADS = 6,
        SLMX_CUDA_WIDTH = 384, SLMX_CUDA_FF_PARAMETERS = 4,
        SLMX_CUDA_ATTENTION_PARAMETERS = 10,
        SLMX_CUDA_PARAMETERS = 4 + SLMX_CUDA_BLOCKS *
@@ -22,6 +22,8 @@ typedef struct {
     int context;
     int vocabulary;
     int max_batch;
+    float dropout;
+    int inference_only;
 } SlmxCudaConfig;
 
 typedef struct {
@@ -38,6 +40,8 @@ typedef struct {
                  char *error, size_t error_size);
     int (*download)(void *trainer, const SlmxCudaParameter *parameters,
                     char *error, size_t error_size);
+    int (*predict_last)(void *trainer, const int *inputs, float *logits,
+                        char *error, size_t error_size);
 } SlmxCudaApi;
 
 typedef const SlmxCudaApi *(*SlmxCudaGetApi)(int abi);

@@ -22,7 +22,7 @@ MAIN = shakespeare$(EXE)
 TOY_TEST = $(TEST_SRC)/toy_test$(EXE)
 CUDA_TEST = test_cuda$(EXE)
 MODEL_SOURCES = $(CPU)/model.c $(CPU)/feed_forward.c $(CPU)/attention.c $(CPU)/activations.c $(CPU)/matrices.c $(SRC)/vocab.c
-MODEL_HEADERS = $(SRC)/model.h $(CPU)/feed_forward.h $(CPU)/attention.h $(CPU)/activations.h $(CPU)/matrices.h $(SRC)/vocab.h
+MODEL_HEADERS = $(SRC)/model.h $(SRC)/dropout.h $(CPU)/feed_forward.h $(CPU)/attention.h $(CPU)/activations.h $(CPU)/matrices.h $(SRC)/vocab.h
 GPU_HOST = $(SRC)/gpu_trainer.c
 GPU_HEADERS = $(SRC)/gpu_trainer.h $(GPU)/slmx_cuda.h
 
@@ -30,14 +30,14 @@ GPU_HEADERS = $(SRC)/gpu_trainer.h $(GPU)/slmx_cuda.h
 
 cuda: $(MAIN) slmx_cuda.dll
 
-slmx_cuda.dll: $(GPU)/slmx_cuda.cu $(GPU)/slmx_cuda.h $(GPU)/build.ps1
+slmx_cuda.dll: $(GPU)/slmx_cuda.cu $(GPU)/slmx_cuda.h $(GPU)/build.ps1 $(SRC)/dropout.h
 	powershell -NoProfile -ExecutionPolicy Bypass -File $(GPU)/build.ps1
 
 cuda-test: $(CUDA_TEST) slmx_cuda.dll
 	./$(CUDA_TEST)
 
-$(CUDA_TEST): $(TEST_SRC)/test_cuda.c $(MODEL_SOURCES) $(MODEL_HEADERS) $(GPU_HOST) $(GPU_HEADERS)
-	$(CC) $(CFLAGS) $(OPENMP) -o $@ $(TEST_SRC)/test_cuda.c $(MODEL_SOURCES) $(GPU_HOST) -lm
+$(CUDA_TEST): $(TEST_SRC)/test_cuda.c $(MODEL_SOURCES) $(MODEL_HEADERS) $(GPU_HOST) $(GPU_HEADERS) $(SRC)/generate.c $(SRC)/generate.h
+	$(CC) $(CFLAGS) $(OPENMP) -o $@ $(TEST_SRC)/test_cuda.c $(MODEL_SOURCES) $(GPU_HOST) $(SRC)/generate.c -lm
 
 test: $(MATRIX) $(ACTIVATIONS) $(VOCAB) $(MODEL) $(ATTENTION)
 	./$(MATRIX)
@@ -58,7 +58,7 @@ toy: $(TOY_TEST)
 clean:
 	$(RM) $(MATRIX) $(ACTIVATIONS) $(VOCAB) $(MODEL) $(ATTENTION) $(MAIN) $(TOY_TEST) $(CUDA_TEST) slmx_cuda.dll slmx_cuda.lib slmx_cuda.exp
 
-$(TOY_TEST): $(TEST_SRC)/toy_test.c $(CPU)/model.c $(SRC)/model.h $(CPU)/feed_forward.c $(CPU)/feed_forward.h $(CPU)/attention.c $(CPU)/attention.h $(CPU)/activations.c $(CPU)/activations.h $(SRC)/vocab.c $(SRC)/vocab.h $(CPU)/matrices.c $(CPU)/matrices.h $(SRC)/generate.c $(SRC)/generate.h
+$(TOY_TEST): $(TEST_SRC)/toy_test.c $(MODEL_SOURCES) $(MODEL_HEADERS) $(SRC)/generate.c $(SRC)/generate.h
 	$(CC) $(CFLAGS) $(OPENMP) -o $(TOY_TEST) $(TEST_SRC)/toy_test.c $(CPU)/model.c $(CPU)/feed_forward.c $(CPU)/attention.c $(CPU)/activations.c $(SRC)/vocab.c $(CPU)/matrices.c $(SRC)/generate.c -lm
 
 $(MAIN): $(SRC)/main.c $(MODEL_SOURCES) $(MODEL_HEADERS) $(SRC)/generate.c $(SRC)/generate.h $(GPU_HOST) $(GPU_HEADERS)
@@ -73,5 +73,5 @@ $(ACTIVATIONS): $(TEST_SRC)/test_activations.c $(CPU)/activations.c $(CPU)/activ
 $(VOCAB): $(TEST_SRC)/test_vocab.c $(SRC)/vocab.c $(SRC)/vocab.h $(CPU)/matrices.c $(CPU)/matrices.h
 	$(CC) $(CFLAGS) -o $(VOCAB) $(TEST_SRC)/test_vocab.c $(SRC)/vocab.c $(CPU)/matrices.c
 
-$(MODEL): $(TEST_SRC)/test_model.c $(CPU)/model.c $(SRC)/model.h $(CPU)/feed_forward.c $(CPU)/feed_forward.h $(CPU)/attention.c $(CPU)/attention.h $(CPU)/activations.c $(CPU)/activations.h $(SRC)/vocab.c $(SRC)/vocab.h $(CPU)/matrices.c $(CPU)/matrices.h $(SRC)/generate.c $(SRC)/generate.h
+$(MODEL): $(TEST_SRC)/test_model.c $(MODEL_SOURCES) $(MODEL_HEADERS) $(SRC)/generate.c $(SRC)/generate.h
 	$(CC) $(CFLAGS) $(OPENMP) -o $(MODEL) $(TEST_SRC)/test_model.c $(CPU)/model.c $(CPU)/feed_forward.c $(CPU)/attention.c $(CPU)/activations.c $(SRC)/vocab.c $(CPU)/matrices.c $(SRC)/generate.c -lm

@@ -1,4 +1,5 @@
 #include "gpu_trainer.h"
+#include "generate.h"
 #include "slmx_cuda.h"
 
 #include <math.h>
@@ -26,13 +27,14 @@ static double seconds(void)
     return (double)tick.QuadPart / frequency.QuadPart;
 }
 
-static int parity(void)
+static int parity(float dropout)
 {
     enum { CONTEXT = 7, BATCH = 2, VOCAB = BPE_BASE_VOCAB_SIZE, ROWS = CONTEXT * BATCH };
     int tokens[] = {'T','o',' ','b','e',',',' ','o','r',' ','n','o','t',' ','t','o',' ','b','e'};
     corpus data = {.token_ids = tokens, .token_count = sizeof tokens / sizeof tokens[0]};
     Model *cpu = new_slmx(VOCAB, CONTEXT);
     Model *mirror = new_slmx(VOCAB, CONTEXT);
+    cpu->dropout = mirror->dropout = dropout;
     GpuTrainer *gpu = gpu_trainer_create(mirror, BATCH);
     matrix *embedded = matrix_create(CONTEXT, MODEL_SLMX_WIDTH);
     int input[ROWS], targets[ROWS];
@@ -51,11 +53,10 @@ static int parity(void)
             if (!corpus_sample_token_sequences(&data, CONTEXT, input + w * CONTEXT,
                                                targets + w * CONTEXT))
                 goto cleanup;
-        double gpu_loss;
-        if (!gpu_trainer_batch(gpu, input, targets, BATCH, 0.0001f, 1,
-                               &gpu_loss, NULL, step == 0 ? logits : NULL))
-            goto cleanup;
         if (step == 0)
+        {
+            if (!gpu_trainer_batch(gpu, input, targets, BATCH, 0.0f, 0, NULL, NULL, logits))
+                goto cleanup;
             for (int w = 0; w < BATCH; w++)
             {
                 model_embed_window(cpu, input + w * CONTEXT, embedded);
@@ -64,6 +65,11 @@ static int parity(void)
                     initial_gap = fmax(initial_gap, fabs((double)cpu->position_logits.data[i] -
                                                        logits[w * CONTEXT * VOCAB + i]));
             }
+        }
+        double gpu_loss;
+        if (!gpu_trainer_batch(gpu, input, targets, BATCH, 0.0001f, 1,
+                               &gpu_loss, NULL, NULL))
+            goto cleanup;
         srand(seed);
         double cpu_loss;
         if (!model_train_steps(cpu, &data, 1, 0.0001f, 1, BATCH, &cpu_loss))
@@ -98,9 +104,9 @@ static int parity(void)
                     fabs(x.all_positions_loss - y.all_positions_loss));
     double download_gap = fmax(fabs(z.last_position_loss - y.last_position_loss),
                                fabs(z.all_positions_loss - y.all_positions_loss));
-    printf("CUDA parity: max initial logit gap %.7g; max batch loss gap %.7g; "
+    printf("CUDA parity (dropout %.2f): max initial logit gap %.7g; max batch loss gap %.7g; "
            "max weight gap %.7g (mean %.7g); validation gap %.7g; exported validation gap %.7g\n",
-           initial_gap, train_gap, update_gap, average_update_gap, eval_gap, download_gap);
+           dropout, initial_gap, train_gap, update_gap, average_update_gap, eval_gap, download_gap);
     success = cpu->adam_step == 3 && x.windows == y.windows && y.windows == z.windows &&
               initial_gap < 0.001 && train_gap < 0.01 && update_gap < 0.0006 &&
               average_update_gap < 1e-5 && eval_gap < 0.01 && download_gap < 0.001;
@@ -194,10 +200,117 @@ cleanup:
     return success;
 }
 
+static int capture_generation(Model *model, const corpus *data, const char *prompt,
+                              int tokens, float temperature, int top_k, GpuTrainer *gpu,
+                              unsigned char *output, size_t capacity, size_t *written)
+{
+    char path[80];
+    snprintf(path, sizeof path, "test_cuda_generate_%lu.tmp", (unsigned long)GetCurrentProcessId());
+    FILE *stream = fopen(path, "w+b");
+    if (stream == NULL)
+        return 0;
+    int ok = generate_with_predictor(model, data, prompt, tokens, temperature,
+                                      top_k, stream, gpu != NULL ? gpu_predict_last : NULL, gpu);
+    if (fflush(stream) != 0 || fseek(stream, 0, SEEK_SET) != 0)
+        ok = 0;
+    *written = fread(output, 1, capacity, stream);
+    if (fgetc(stream) != EOF || ferror(stream))
+        ok = 0;
+    if (fclose(stream) != 0)
+        ok = 0;
+    remove(path);
+    return ok;
+}
+
+static int inference_parity(void)
+{
+    enum { CONTEXT = 7, VOCAB = BPE_BASE_VOCAB_SIZE };
+    Model *model = new_slmx(VOCAB, CONTEXT);
+    model->dropout = 0.1f;
+    GpuTrainer *gpu = gpu_inference_create(model);
+    corpus data = {0};
+    matrix *input = matrix_create(CONTEXT, MODEL_SLMX_WIDTH);
+    float logits[VOCAB];
+    int ids[] = {'T','o',' ','b','e',',',' '};
+    int ok = gpu != NULL && gpu_predict_last(gpu, ids, logits);
+    model_embed_window(model, ids, input);
+    model_forward_positions(model, input);
+    double gap = 0.0;
+    for (int i = 0; ok && i < VOCAB; i++)
+    {
+        double difference = fabs((double)model->position_logits.data[(CONTEXT - 1) * VOCAB + i] -
+                                 logits[i]);
+        if (!isfinite(difference))
+            ok = 0;
+        gap = fmax(gap, difference);
+    }
+
+    const char *prompts[] = {"To", "To be, or not to be"};
+    for (int p = 0; ok && p < 2; p++)
+    {
+        unsigned char cpu_text[8], cuda_text[8];
+        size_t a, b;
+        int top_k = p == 0 ? 1 : 20;
+        srand(77);
+        ok = capture_generation(model, &data, prompts[p], 8, 0.7f, top_k, NULL,
+                                cpu_text, sizeof cpu_text, &a);
+        srand(77);
+        ok = ok && capture_generation(model, &data, prompts[p], 8, 0.7f, top_k, gpu,
+                                      cuda_text, sizeof cuda_text, &b) &&
+             a == sizeof cpu_text && a == b && memcmp(cpu_text, cuda_text, a) == 0;
+    }
+    printf("CUDA inference: max last-row logit gap %.7g; sliding generation %s\n",
+           gap, ok ? "matches" : "failed");
+    matrix_free(input);
+    gpu_trainer_free(gpu);
+    model_free(model);
+    return ok && gap < 0.001;
+}
+
+static int inference_benchmark(const char *checkpoint)
+{
+    enum { TOKENS = 16 };
+    Model *model = NULL;
+    corpus data = {0};
+    model_load(checkpoint, &model, &data);
+    if (model == NULL)
+        return 0;
+    double start = seconds();
+    GpuTrainer *gpu = gpu_inference_create(model);
+    double upload = seconds() - start;
+    unsigned char a[TOKENS * BPE_MAX_TOKEN_BYTES], b[sizeof a];
+    size_t an, bn;
+    int ok = gpu != NULL;
+    if (ok)
+        ok = capture_generation(model, &data, "To be", 1, 1.0f, 1, NULL, a, sizeof a, &an);
+    start = seconds();
+    ok = ok && capture_generation(model, &data, "To be", TOKENS, 1.0f, 1, NULL, a, sizeof a, &an);
+    double cpu = seconds() - start;
+    start = seconds();
+    ok = ok && capture_generation(model, &data, "To be", 1, 1.0f, 1, gpu, b, sizeof b, &bn);
+    double first = seconds() - start;
+    start = seconds();
+    ok = ok && capture_generation(model, &data, "To be", TOKENS, 1.0f, 1, gpu, b, sizeof b, &bn);
+    double cuda = seconds() - start;
+    if (ok)
+    {
+        printf("Inference benchmark: context %d, %d tokens, CPU %.3f s (%.1f tokens/s), "
+               "CUDA %.3f s (%.1f tokens/s), speedup %.2fx\n",
+               model->context, TOKENS, cpu, TOKENS / cpu, cuda, TOKENS / cuda, cpu / cuda);
+        printf("CUDA setup %.3f s; first token after setup %.3f s; greedy outputs %s\n",
+               upload, first, an == bn && memcmp(a, b, an) == 0 ? "match" : "differ");
+    }
+    gpu_trainer_free(gpu);
+    model_free(model);
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 3 && strcmp(argv[1], "--inference-benchmark") == 0)
+        return inference_benchmark(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
     if (argc > 2 || (argc == 2 && strcmp(argv[1], "--benchmark") != 0))
         return EXIT_FAILURE;
-    int ok = argc == 2 ? benchmark() : parity();
+    int ok = argc == 2 ? benchmark() : (parity(0.0f) && parity(0.1f) && inference_parity());
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

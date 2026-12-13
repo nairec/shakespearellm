@@ -1,4 +1,5 @@
 #include "slmx_cuda.h"
+#include "../src/dropout.h"
 
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -157,10 +158,10 @@ __global__ void layer_norm(float *y, const float *x, const float *bias,
         variance += centered * centered;
     }
     float inv = 1.0f / sqrtf(variance / D + 1e-5f);
-    inverse_std[row] = inv;
+    if (inverse_std) inverse_std[row] = inv;
     for (int d = 0; d < D; d++) {
         float z = (y[base + d] - mean) * inv;
-        norm[base + d] = z;
+        if (norm) norm[base + d] = z;
         y[base + d] = z * gamma[d] + beta[d];
     }
 }
@@ -197,10 +198,22 @@ __global__ void bias_gradient(const float *dy, float *db, int rows, int width)
     db[d] = sum;
 }
 
-__global__ void relu_gradient(const float *hidden, float *gradient, int count)
+__global__ void dropout_hidden(float *hidden, int count, int context, uint64_t step,
+                               int block, float probability, float scale)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count && hidden[i] <= 0.0f) gradient[i] = 0.0f;
+    if (i < count) {
+        int window = i / (context * F);
+        uint32_t element = (uint32_t)(i % (context * F));
+        uint32_t key = dropout_key(step, block, window);
+        hidden[i] = dropout_keep(key, element, probability) ? hidden[i] * scale : 0.0f;
+    }
+}
+
+__global__ void relu_gradient(const float *hidden, float *gradient, int count, float scale)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) gradient[i] = hidden[i] <= 0.0f ? 0.0f : gradient[i] * scale;
 }
 
 __global__ void layer_norm_gradient(const float *dy, float *dx, const float *norm,
@@ -327,29 +340,33 @@ constexpr int attention_base(int b) {
     return 4 + L * SLMX_CUDA_FF_PARAMETERS + b * SLMX_CUDA_ATTENTION_PARAMETERS;
 }
 
-bool forward(Trainer &g, int windows, const Error &err)
+float *forward_hidden(Trainer &g, int windows, int train, const Error &err)
 {
-    int T = g.cfg.context, V = g.cfg.vocabulary, rows = windows * T;
+    int T = g.cfg.context, rows = windows * T;
     embeddings<<<grid(rows * D), Threads>>>(g.inputs, g.wp(2), g.wp(3), g.embedded, rows, T);
     float *x = g.embedded;
     for (int b = 0; b < L; b++) {
-        Layer &l = g.layers[b];
+        Layer &l = g.layers[g.cfg.inference_only ? b % 2 : b];
         int a = attention_base(b), f = ff_base(b);
         if (!linear(g, x, rows, D, D, a, g.wp(a+4), l.q, err) ||
             !linear(g, x, rows, D, D, a+1, g.wp(a+5), l.k, err) ||
-            !linear(g, x, rows, D, D, a+2, g.wp(a+6), l.v, err)) return false;
+            !linear(g, x, rows, D, D, a+2, g.wp(a+6), l.v, err)) return nullptr;
         attention_weights<<<grid(rows * H * T), Threads>>>(l.q, l.k, l.attention, T, rows * H * T);
         attention_softmax<<<grid(rows * H), Threads>>>(l.attention, T, rows * H);
         attention_mix<<<grid(rows * D), Threads>>>(l.attention, l.v, l.context, rows, T);
-        if (!linear(g, l.context, rows, D, D, a+3, nullptr, l.normalized, err)) return false;
+        if (!linear(g, l.context, rows, D, D, a+3, nullptr, l.normalized, err)) return nullptr;
         layer_norm<<<grid(rows), Threads>>>(l.normalized, x, g.wp(a+7), g.wp(a+8), g.wp(a+9),
                                              l.norm, l.inverse_std, rows);
-        if (!linear(g, l.normalized, rows, D, F, f, g.wp(f+1), l.hidden, err, true) ||
-            !linear(g, l.hidden, rows, F, D, f+2, g.wp(f+3), l.output, err, false, l.normalized))
-            return false;
+        if (!linear(g, l.normalized, rows, D, F, f, g.wp(f+1), l.hidden, err, true))
+            return nullptr;
+        if (train && g.cfg.dropout > 0.0f)
+            dropout_hidden<<<grid(rows * F), Threads>>>(l.hidden, rows * F, T, g.step, b,
+                                                          g.cfg.dropout, 1.0f / (1.0f - g.cfg.dropout));
+        if (!linear(g, l.hidden, rows, F, D, f+2, g.wp(f+3), l.output, err, false, l.normalized))
+            return nullptr;
         x = l.output;
     }
-    return linear(g, x, rows, D, V, 0, g.wp(1), g.logits, err);
+    return x;
 }
 
 bool backward(Trainer &g, int windows, const Error &err)
@@ -364,7 +381,8 @@ bool backward(Trainer &g, int windows, const Error &err)
         int a = attention_base(b), f = ff_base(b);
         if (!linear_backward(g, l.hidden, g.dx, g.dh, rows, F, D, f+2, f+3, Zero, err))
             return false;
-        relu_gradient<<<grid(rows * F), Threads>>>(l.hidden, g.dh, rows * F);
+        relu_gradient<<<grid(rows * F), Threads>>>(l.hidden, g.dh, rows * F,
+                                                    1.0f / (1.0f - g.cfg.dropout));
         if (!linear_backward(g, l.normalized, g.dh, g.dx, rows, D, F, f, f+1, One, err))
             return false;
         norm_parameter_gradient<<<grid(D), Threads>>>(g.dx, l.norm, g.gp(a+8), g.gp(a+9), rows);
@@ -389,7 +407,8 @@ bool backward(Trainer &g, int windows, const Error &err)
 bool initialize(Trainer &g, const SlmxCudaParameter *params, const Error &err)
 {
     int T = g.cfg.context, V = g.cfg.vocabulary, B = g.cfg.max_batch;
-    if (T <= 0 || V < 256 || V > 512 || B <= 0 ||
+    if (T <= 0 || V < 256 || V > 512 || B <= 0 || (g.cfg.inference_only && B != 1) ||
+        !(g.cfg.dropout >= 0.0f && g.cfg.dropout < 1.0f) ||
         static_cast<long long>(T) * B > INT_MAX / (H * static_cast<long long>(T)) ||
         static_cast<long long>(T) * B > INT_MAX / F)
         return err.fail("invalid SLMX CUDA dimensions");
@@ -410,26 +429,33 @@ bool initialize(Trainer &g, const SlmxCudaParameter *params, const Error &err)
     if (!err.blas(cublasCreate(&g.blas), "create cuBLAS handle") ||
         !err.blas(cublasSetMathMode(g.blas, CUBLAS_PEDANTIC_MATH), "set FP32 math mode"))
         return false;
-    g.host_loss = new (std::nothrow) float[g.rows];
-    if (!g.host_loss) return err.fail("could not allocate host loss buffer");
     auto alloc = [&](auto &p, size_t n) { return g.allocate(p, n, err); };
     int channels = g.rows * D, scores = g.rows * H * T, classes = g.rows * V;
-    if (!alloc(g.p,g.count) || !alloc(g.g,g.count) || !alloc(g.m,g.count) || !alloc(g.v,g.count) ||
-        !alloc(g.inputs,g.rows) || !alloc(g.targets,g.rows) || !alloc(g.loss,g.rows) ||
-        !alloc(g.embedded,channels) || !alloc(g.logits,classes) || !alloc(g.dlogits,classes) ||
-        !alloc(g.dx,channels) || !alloc(g.residual,channels) || !alloc(g.dq,channels) ||
-        !alloc(g.dk,channels) || !alloc(g.dv,channels) || !alloc(g.dcontext,channels) ||
-        !alloc(g.dscores,scores) || !alloc(g.dh,g.rows*F)) return false;
-    for (Layer &l : g.layers)
+    if (!alloc(g.p,g.count) || !alloc(g.inputs,g.rows) || !alloc(g.embedded,channels) ||
+        !alloc(g.logits,g.cfg.inference_only ? V : classes)) return false;
+    if (!g.cfg.inference_only) {
+        g.host_loss = new (std::nothrow) float[g.rows];
+        if (!g.host_loss) return err.fail("could not allocate host loss buffer");
+        if (!alloc(g.g,g.count) || !alloc(g.m,g.count) || !alloc(g.v,g.count) ||
+            !alloc(g.targets,g.rows) || !alloc(g.loss,g.rows) || !alloc(g.dlogits,classes) ||
+            !alloc(g.dx,channels) || !alloc(g.residual,channels) || !alloc(g.dq,channels) ||
+            !alloc(g.dk,channels) || !alloc(g.dv,channels) || !alloc(g.dcontext,channels) ||
+            !alloc(g.dscores,scores) || !alloc(g.dh,g.rows*F)) return false;
+    }
+    for (int b = 0; b < (g.cfg.inference_only ? 2 : L); b++) {
+        Layer &l = g.layers[b];
         if (!alloc(l.q,channels) || !alloc(l.k,channels) || !alloc(l.v,channels) ||
-            !alloc(l.attention,scores) || !alloc(l.context,channels) || !alloc(l.norm,channels) ||
-            !alloc(l.inverse_std,g.rows) || !alloc(l.normalized,channels) ||
+            !alloc(l.attention,scores) || !alloc(l.context,channels) || !alloc(l.normalized,channels) ||
             !alloc(l.hidden,g.rows*F) || !alloc(l.output,channels)) return false;
+        if (!g.cfg.inference_only && (!alloc(l.norm,channels) || !alloc(l.inverse_std,g.rows)))
+            return false;
+    }
     for (int i = 0; i < SLMX_CUDA_PARAMETERS; i++)
         if (!err.cuda(cudaMemcpy(g.wp(i), params[i].values, params[i].count * sizeof(float),
                                  cudaMemcpyHostToDevice), "upload model weights")) return false;
-    return err.cuda(cudaMemset(g.m, 0, size_t(g.count) * sizeof(float)), "clear Adam first moment") &&
-           err.cuda(cudaMemset(g.v, 0, size_t(g.count) * sizeof(float)), "clear Adam second moment");
+    return g.cfg.inference_only ||
+           (err.cuda(cudaMemset(g.m, 0, size_t(g.count) * sizeof(float)), "clear Adam first moment") &&
+            err.cuda(cudaMemset(g.v, 0, size_t(g.count) * sizeof(float)), "clear Adam second moment"));
 }
 
 void *create(SlmxCudaConfig config, const SlmxCudaParameter *params, char *error, size_t size)
@@ -452,7 +478,7 @@ int batch(void *trainer, const int *inputs, const int *targets, int windows, flo
 {
     Error err{error, size};
     Trainer &g = *static_cast<Trainer *>(trainer);
-    if (!inputs || !targets || !loss || windows <= 0 || windows > g.cfg.max_batch ||
+    if (g.cfg.inference_only || !inputs || !targets || !loss || windows <= 0 || windows > g.cfg.max_batch ||
         (train && (!(lr > 0) || !std::isfinite(lr))))
         return err.fail("invalid CUDA batch");
     int T = g.cfg.context, rows = windows * T;
@@ -463,7 +489,10 @@ int batch(void *trainer, const int *inputs, const int *targets, int windows, flo
     if (!err.cuda(cudaMemcpy(g.inputs, inputs, size_t(rows) * sizeof(int), cudaMemcpyHostToDevice),
                   "upload input tokens") ||
         !err.cuda(cudaMemcpy(g.targets, targets, size_t(rows) * sizeof(int), cudaMemcpyHostToDevice),
-                  "upload target tokens") || !forward(g, windows, err)) return 0;
+                  "upload target tokens")) return 0;
+    const float *hidden = forward_hidden(g, windows, train, err);
+    if (!hidden || !linear(g, hidden, rows, D, g.cfg.vocabulary, 0, g.wp(1), g.logits, err))
+        return 0;
     cross_entropy<<<grid(rows), Threads>>>(g.logits, g.targets, g.loss, train ? g.dlogits : nullptr,
                                            g.cfg.vocabulary, rows);
     if (!err.cuda(cudaGetLastError(), "launch forward kernels") ||
@@ -500,10 +529,31 @@ int download(void *trainer, const SlmxCudaParameter *params, char *error, size_t
     }
     return 1;
 }
+
+int predict_last(void *trainer, const int *inputs, float *logits, char *error, size_t size)
+{
+    Error err{error, size};
+    Trainer &g = *static_cast<Trainer *>(trainer);
+    if (!inputs || !logits)
+        return err.fail("invalid CUDA inference buffers");
+    const int T = g.cfg.context, V = g.cfg.vocabulary;
+    for (int t = 0; t < T; t++)
+        if (inputs[t] < 0 || inputs[t] >= V)
+            return err.fail("token ID is outside the vocabulary");
+    if (!err.cuda(cudaMemcpy(g.inputs, inputs, size_t(T) * sizeof(int), cudaMemcpyHostToDevice),
+                  "upload inference window")) return 0;
+    const float *hidden = forward_hidden(g, 1, 0, err);
+    if (hidden == nullptr ||
+        !linear(g, hidden + size_t(T - 1) * D, 1, D, V, 0, g.wp(1), g.logits, err))
+        return 0;
+    return err.cuda(cudaGetLastError(), "launch inference kernels") &&
+           err.cuda(cudaMemcpy(logits, g.logits, size_t(V) * sizeof(float), cudaMemcpyDeviceToHost),
+                    "download last-position logits");
+}
 } // namespace
 
 extern "C" __declspec(dllexport) const SlmxCudaApi *slmx_cuda_get_api(int abi)
 {
-    static const SlmxCudaApi api{create, destroy, batch, download};
+    static const SlmxCudaApi api{create, destroy, batch, download, predict_last};
     return abi == SLMX_CUDA_ABI ? &api : nullptr;
 }

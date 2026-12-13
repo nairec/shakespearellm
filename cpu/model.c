@@ -1,4 +1,5 @@
 #include "model.h"
+#include "dropout.h"
 #include "activations.h"
 #include "matrices.h"
 #include "vocab.h"
@@ -291,6 +292,8 @@ static Model *create_model(int vocab_size, int context_size, int hidden_size, in
     model->optimizer = OPTIMIZER_SGD;
     model->architecture = MODEL_ARCH_POSITIONAL;
     model->adam_step = 0;
+    model->training_step = 0;
+    model->dropout = 0.0f;
     model->position_embeddings = (matrix){0};
     model->dPositionEmbeddings = (matrix){0};
     model->mPositionEmbeddings = (matrix){0};
@@ -640,7 +643,8 @@ static matrix *position_block_output(const PositionBlock *block)
     return block->feed_forward != NULL ? block->feed_forward->output : &block->attention->output;
 }
 
-void model_forward_positions(Model *model, const matrix *input_sequence)
+static void model_forward_positions_with_dropout(Model *model, const matrix *input_sequence,
+                                                  float dropout, uint64_t step, int window)
 {
     int D = model->E.cols;
     if (input_sequence->rows != model->context || input_sequence->cols != D)
@@ -659,7 +663,8 @@ void model_forward_positions(Model *model, const matrix *input_sequence)
         PositionBlock *block = &blocks[b];
         attention_forward(block->attention, sequence, &block->attention->output);
         if (block->feed_forward != NULL)
-            feed_forward_run(block->feed_forward, &block->attention->output);
+            feed_forward_run_with_dropout(block->feed_forward, &block->attention->output,
+                                          dropout, dropout > 0.0f ? dropout_key(step, b, window) : 0);
         sequence = position_block_output(block);
     }
 
@@ -679,6 +684,11 @@ void model_forward_positions(Model *model, const matrix *input_sequence)
                                 model->position_probs.data + (size_t)t * model->vocab_size};
         activations_softmax(&logits, &probabilities);
     }
+}
+
+void model_forward_positions(Model *model, const matrix *input_sequence)
+{
+    model_forward_positions_with_dropout(model, input_sequence, 0.0f, 0, 0);
 }
 
 int model_position_losses(const Model *model, const int *target_ids, float *losses)
@@ -745,11 +755,12 @@ static void model_zero_position_gradients(Model *model)
 
 static int model_accumulate_position_gradients(Model *model, const matrix *input,
                                                const int *input_ids,
-                                               const int *target_ids, double *loss_sum)
+                                               const int *target_ids, double *loss_sum,
+                                               float dropout, uint64_t step, int window)
 {
     int D = model->E.cols;
     float losses[model->context];
-    model_forward_positions(model, input);
+    model_forward_positions_with_dropout(model, input, dropout, step, window);
     if (!model_position_losses(model, target_ids, losses))
         return 0;
 
@@ -1281,7 +1292,8 @@ static int accumulate_parallel_batch(ModelTrainPool *pool, const corpus *data, d
             const int *targets = pool->target_ids + row;
             model_embed_window(worker->model, input, worker->input);
             if (!model_accumulate_position_gradients(worker->model, worker->input,
-                                                     input, targets, &worker->loss))
+                                                     input, targets, &worker->loss,
+                                                     pool->owner->dropout, pool->owner->training_step, w))
             {
                 worker->ok = 0;
                 break;
@@ -1364,7 +1376,8 @@ int model_train_steps_with_pool(Model *model, const corpus *data, int steps, flo
             if (positional)
             {
                 if (!model_accumulate_position_gradients(model, input, input_ids, target_ids,
-                                                         &window_loss))
+                                                         &window_loss, model->dropout,
+                                                         model->training_step, w))
                     goto invalid_loss;
             }
             else
@@ -1393,6 +1406,7 @@ int model_train_steps_with_pool(Model *model, const corpus *data, int steps, flo
             model_compute_descent(model, learning_rate, batch_size);
             model_zero_batch_gradients(model);
         }
+        model->training_step++;
         if ((i + 1) % log_every == 0)
         {
             fprintf(stdout, "step %d: training loss %f\n", i + 1,
