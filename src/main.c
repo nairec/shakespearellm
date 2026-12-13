@@ -1,4 +1,5 @@
 #include "generate.h"
+#include "gpu_trainer.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -38,6 +39,8 @@ typedef struct {
     int legacy_hidden;
     int context;
     int batch_size;
+    int workers;
+    int use_cuda;
     int steps;
     int checkpoint_interval;
     float learning_rate;
@@ -72,18 +75,21 @@ static int parse_train_options(int argc, char **argv, train_options *options)
         const char *flag = argv[i];
         int is_name = strcmp(flag, "-n") == 0;
         int is_architecture = strcmp(flag, "-a") == 0;
+        int is_device = strcmp(flag, "--device") == 0;
         int *field = NULL;
         if (strcmp(flag, "-c") == 0)
             field = &options->context;
         else if (strcmp(flag, "-b") == 0)
             field = &options->batch_size;
+        else if (strcmp(flag, "-j") == 0)
+            field = &options->workers;
         else if (strcmp(flag, "-s") == 0)
             field = &options->steps;
         else if (strcmp(flag, "-i") == 0)
             field = &options->checkpoint_interval;
         else if (strcmp(flag, "-H") == 0)
             field = &options->legacy_hidden;
-        else if (!is_name && !is_architecture && strcmp(flag, "-l") != 0)
+        else if (!is_name && !is_architecture && !is_device && strcmp(flag, "-l") != 0)
         {
             fprintf(stderr, "Unknown option: %s\n", flag);
             return 0;
@@ -116,8 +122,17 @@ static int parse_train_options(int argc, char **argv, train_options *options)
                 options->architecture = MODEL_ARCH_POSITIONAL_EMBEDDINGS;
             else if (strcmp(value, "slm8") == 0)
                 options->architecture = MODEL_ARCH_FEED_FORWARD;
+            else if (strcmp(value, "slm9") == 0)
+                options->architecture = MODEL_ARCH_MULTI_HEAD;
+            else if (strcmp(value, "slmx") == 0)
+                options->architecture = MODEL_ARCH_SLMX;
             else
                 valid = 0;
+        }
+        else if (is_device)
+        {
+            valid = strcmp(value, "cpu") == 0 || strcmp(value, "cuda") == 0;
+            options->use_cuda = strcmp(value, "cuda") == 0;
         }
         else if (field != NULL)
             valid = parse_int_at_least(value, 1, field);
@@ -134,6 +149,24 @@ static int parse_train_options(int argc, char **argv, train_options *options)
         fprintf(stderr, "-H requires -a slm5.\n");
         return 0;
     }
+    if (options->use_cuda && (options->architecture != MODEL_ARCH_SLMX || options->workers != 1))
+    {
+        fprintf(stderr, "--device cuda requires -a slmx; -j controls CPU workers.\n");
+        return 0;
+    }
+    if (options->workers > 1 && options->architecture != MODEL_ARCH_FEED_FORWARD &&
+        options->architecture != MODEL_ARCH_MULTI_HEAD && options->architecture != MODEL_ARCH_SLMX)
+    {
+        fprintf(stderr, "-j above 1 requires -a slm8, -a slm9 or -a slmx.\n");
+        return 0;
+    }
+#ifndef _OPENMP
+    if (options->workers > 1 && options->batch_size > 1)
+    {
+        fprintf(stderr, "-j above 1 requires an OpenMP build.\n");
+        return 0;
+    }
+#endif
     return 1;
 }
 
@@ -240,16 +273,46 @@ static int train(const train_options *options)
     int hidden = positional ? 1 : options->legacy_hidden;
     if (hidden == 0)
         hidden = DEFAULT_LEGACY_HIDDEN;
-    Model *model = model_create(BPE_BASE_VOCAB_SIZE + train_data.bpe.merge_count,
-                                options->context, hidden);
+    int multi_head = options->architecture == MODEL_ARCH_MULTI_HEAD ||
+                     options->architecture == MODEL_ARCH_SLMX;
+    int with_feed_forward = options->architecture == MODEL_ARCH_FEED_FORWARD || multi_head;
+    int width = options->architecture == MODEL_ARCH_SLMX ? MODEL_SLMX_WIDTH
+        : with_feed_forward ? MODEL_SLM8_WIDTH : MODEL_LEGACY_WIDTH;
+    Model *model = model_create_with_width(BPE_BASE_VOCAB_SIZE + train_data.bpe.merge_count,
+                                           options->context, hidden, width);
     if (options->architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS ||
-        options->architecture == MODEL_ARCH_FEED_FORWARD)
+        with_feed_forward)
         model_enable_position_embeddings(model);
     else
         model->architecture = options->architecture;
-    if (options->architecture == MODEL_ARCH_FEED_FORWARD)
+    if (with_feed_forward)
         model_enable_feed_forward(model);
+    if (multi_head)
+        model_enable_multi_head(model, MODEL_SLM9_BLOCKS);
     model->optimizer = OPTIMIZER_ADAM;
+    int workers = options->workers < options->batch_size ? options->workers : options->batch_size;
+    ModelTrainPool *pool = NULL;
+    GpuTrainer *gpu = NULL;
+    if (options->use_cuda)
+        gpu = gpu_trainer_create(model, options->batch_size);
+    else if (workers > 1)
+        pool = model_train_pool_create(model, options->batch_size, workers);
+    if ((options->use_cuda && gpu == NULL) || (workers > 1 && pool == NULL))
+    {
+        model_free(model);
+        free(validation_data.token_ids);
+        free(train_data.token_ids);
+        free(data.text);
+        return EXIT_FAILURE;
+    }
+    if (gpu != NULL)
+        printf("Training device: CUDA\n");
+    else
+        printf("Training worker slots: %d\n", workers);
+    if (multi_head)
+        printf("%s: width %d, %d blocks, %d heads per block\n",
+               model->architecture == MODEL_ARCH_SLMX ? "SLMX" : "SLM9",
+               model->E.cols, model_block_count(model), model->attention1.num_heads);
     /* Sample the same training windows even if initialization consumes a different RNG sequence. */
     srand(2);
     FILE *metrics = NULL;
@@ -264,8 +327,11 @@ static int train(const train_options *options)
         double training_loss = 0.0;
         ModelEvalLoss validation;
         double start = monotonic_seconds();
-        if (!model_train_steps(model, &train_data, batches, options->learning_rate,
-                               batches, options->batch_size, &training_loss))
+        int trained = gpu != NULL
+            ? gpu_train_steps(gpu, &train_data, batches, options->learning_rate, &training_loss)
+            : model_train_steps_with_pool(model, &train_data, batches, options->learning_rate,
+                                           batches, options->batch_size, &training_loss, pool);
+        if (!trained)
         {
             status = EXIT_FAILURE;
             break;
@@ -278,7 +344,10 @@ static int train(const train_options *options)
             break;
         }
         training_seconds += end - start;
-        if (!model_eval_losses(model, &validation_data, VALIDATION_WINDOWS, &validation) ||
+        int validated = gpu != NULL
+            ? gpu_eval_losses(gpu, &validation_data, VALIDATION_WINDOWS, &validation) && gpu_download_weights(gpu)
+            : model_eval_losses(model, &validation_data, VALIDATION_WINDOWS, &validation);
+        if (!validated ||
             !model_save(model, &train_data, checkpoint_path))
         {
             status = EXIT_FAILURE;
@@ -322,6 +391,8 @@ static int train(const train_options *options)
         fprintf(stderr, "Could not close the training metrics file %s.\n", metrics_path);
         status = EXIT_FAILURE;
     }
+    gpu_trainer_free(gpu);
+    model_train_pool_free(pool);
     model_free(model);
     free(validation_data.token_ids);
     free(train_data.token_ids);
@@ -474,13 +545,18 @@ static int evaluate_checkpoints(const char *first, const char *second, int valid
         if (!model_eval_losses(models[i], &block, validation ? VALIDATION_WINDOWS : 0, &result))
             goto cleanup;
         int positional = models[i]->architecture != MODEL_ARCH_LEGACY_FLAT;
-        const char *architecture = models[i]->architecture == MODEL_ARCH_FEED_FORWARD ? "SLM8"
+        const char *architecture = models[i]->architecture == MODEL_ARCH_SLMX ? "SLMX"
+            : models[i]->architecture == MODEL_ARCH_MULTI_HEAD ? "SLM9"
+            : models[i]->architecture == MODEL_ARCH_FEED_FORWARD ? "SLM8"
             : models[i]->architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS ? "SLM7"
             : positional ? "SLM6" : "SLM5";
         if (validation)
         {
-            printf("%s (%s) | val_loss: %.6f | val_windows: %zu",
-                   paths[i], architecture, result.last_position_loss,
+            printf("%s (%s", paths[i], architecture);
+            if (models[i]->architecture == MODEL_ARCH_MULTI_HEAD || models[i]->architecture == MODEL_ARCH_SLMX)
+                printf(", width %d, %d blocks, %d heads", models[i]->E.cols,
+                       model_block_count(models[i]), models[i]->attention1.num_heads);
+            printf(") | val_loss: %.6f | val_windows: %zu", result.last_position_loss,
                    result.windows);
             if (positional)
                 printf(" | val_loss_all_positions: %.6f", result.all_positions_loss);
@@ -529,8 +605,13 @@ static void print_usage(FILE *stream, const char *program)
             "           Use ASCII letters, digits, underscores or hyphens (no leading hyphen).\n"
             "  -c N   Context length in tokens (default: %d)\n"
             "  -b N   Windows per batch (default: %d)\n"
+            "  -j N   Training workers for slm8/slm9/slmx, up to the batch size (default: 1)\n"
+            "  --device cpu|cuda  Training device (default: cpu; CUDA supports slmx)\n"
             "  -s N   Training steps (default: %d)\n"
-            "  -a A   Architecture: slm5, slm6, slm7 or slm8 (default: slm6)\n"
+            "  -a A   Architecture: slm5, slm6, slm7, slm8, slm9 or slmx (default: slm6)\n"
+            "         New slm8 models use 64-dimensional embeddings.\n"
+            "         slm9 uses 64 dimensions and slmx uses 384 dimensions.\n"
+            "         Both train with six blocks and six heads per block.\n"
             "  -H N   Hidden layer size for slm5 (default: %d)\n"
             "  -i N   Checkpoint interval in steps (default: %d)\n"
             "  -l X   Adam learning rate (default: %g)\n"
@@ -563,6 +644,7 @@ int main(int argc, char **argv)
             .architecture = MODEL_ARCH_POSITIONAL,
             .context = DEFAULT_CONTEXT,
             .batch_size = BATCH_SIZE,
+            .workers = 1,
             .steps = DEFAULT_STEPS,
             .checkpoint_interval = CHECKPOINT_INTERVAL,
             .learning_rate = default_learning_rate

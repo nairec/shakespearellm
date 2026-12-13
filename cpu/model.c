@@ -19,17 +19,37 @@
 #include <unistd.h>
 #endif
 
-#define D 16
 #define MODEL_FILE_MARK_LEGACY "SLM5"
 #define MODEL_FILE_MARK_POSITIONAL "SLM6"
 #define MODEL_FILE_MARK_POSITIONAL_EMBEDDINGS "SLM7"
 #define MODEL_FILE_MARK_FEED_FORWARD "SLM8"
+#define MODEL_FILE_MARK_FEED_FORWARD_WIDE "SL8W"
+#define MODEL_FILE_MARK_MULTI_HEAD "SLM9"
+#define MODEL_FILE_MARK_SLMX "SLMX"
 #define MODEL_FILE_MARK_SIZE 4
+/* Legacy SLM9 starts with a positive vocabulary size after the signature. */
+static const int32_t slm9_three_block_tag = -3;
+static const int32_t slm9_six_block_tag = -6;
+static const int32_t slm9_width384_tag = -384;
+
+enum { ATTENTION_PARAMETER_COUNT = 10 };
+struct ExtraTransformerBlock {
+    attention_head attention;
+    FeedForward feed_forward;
+    matrix first_moment[ATTENTION_PARAMETER_COUNT];
+    matrix second_moment[ATTENTION_PARAMETER_COUNT];
+};
+
+static int has_feed_forward(model_architecture architecture)
+{
+    return architecture == MODEL_ARCH_FEED_FORWARD || architecture == MODEL_ARCH_MULTI_HEAD ||
+           architecture == MODEL_ARCH_SLMX;
+}
 
 static int has_position_embeddings(model_architecture architecture)
 {
     return architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS ||
-           architecture == MODEL_ARCH_FEED_FORWARD;
+           has_feed_forward(architecture);
 }
 
 static int write_matrix(FILE *file, const matrix *m)
@@ -156,9 +176,10 @@ static void model_zero_batch_gradients(Model *model)
     attention_zero_gradients(&model->attention2);
 }
 
-static void attention_head_create(attention_head *head, int context)
+static void attention_head_create(attention_head *head, int context, int D, int heads)
 {
     head->C = (size_t)context;
+    head->num_heads = heads;
     matrix_own(&head->Wq, D, D);
     matrix_own(&head->Wk, D, D);
     matrix_own(&head->Wv, D, D);
@@ -167,8 +188,8 @@ static void attention_head_create(attention_head *head, int context)
     matrix_own(&head->bk, 1, D);
     matrix_own(&head->bv, 1, D);
     matrix_own(&head->bo, 1, D);
-    matrix_own(&head->scores, context, context);
-    matrix_own(&head->attention, context, context);
+    matrix_own(&head->scores, heads * context, context);
+    matrix_own(&head->attention, heads * context, context);
     matrix_own(&head->norm_scale, 1, D);
     matrix_own(&head->norm_bias, 1, D);
     matrix_own(&head->dWq, D, D);
@@ -228,10 +249,11 @@ static void attention_head_free(attention_head *head)
     matrix_release(&head->output);
 }
 
-static int valid_matrix_sizes(int vocab_size, int context_size, int hidden_size)
+static int valid_matrix_sizes(int vocab_size, int context_size, int hidden_size, int D)
 {
     uint64_t max_floats = SIZE_MAX / sizeof(float);
-    return vocab_size > 0 && context_size > 0 && hidden_size > 0 &&
+    return (D == MODEL_LEGACY_WIDTH || D == MODEL_SLM8_WIDTH || D == MODEL_SLMX_WIDTH) &&
+           vocab_size > 0 && context_size > 0 && hidden_size > 0 &&
            (uint64_t)context_size * context_size <= INT_MAX &&
            context_size <= INT_MAX / D &&
            (uint64_t)context_size * context_size <= max_floats &&
@@ -242,10 +264,16 @@ static int valid_matrix_sizes(int vocab_size, int context_size, int hidden_size)
 
 Model *model_create(int vocab_size, int context_size, int hidden_size)
 {
-    if (!valid_matrix_sizes(vocab_size, context_size, hidden_size))
+    return model_create_with_width(vocab_size, context_size, hidden_size, MODEL_LEGACY_WIDTH);
+}
+
+static Model *create_model(int vocab_size, int context_size, int hidden_size, int D,
+                           int print_dimensions)
+{
+    if (!valid_matrix_sizes(vocab_size, context_size, hidden_size, D))
     {
-        fprintf(stderr, "model_create: invalid dimensions V=%d C=%d H=%d\n",
-                vocab_size, context_size, hidden_size);
+        fprintf(stderr, "model_create: invalid dimensions V=%d C=%d H=%d D=%d\n",
+                vocab_size, context_size, hidden_size, D);
         exit(EXIT_FAILURE);
     }
 
@@ -270,8 +298,10 @@ Model *model_create(int vocab_size, int context_size, int hidden_size)
     model->feed_forward1 = (FeedForward){0};
     model->feed_forward2 = (FeedForward){0};
 
-    attention_head_create(&model->attention1, context_size);
-    attention_head_create(&model->attention2, context_size);
+    model->extra_blocks = NULL;
+    model->extra_block_count = 0;
+    attention_head_create(&model->attention1, context_size, D, 1);
+    attention_head_create(&model->attention2, context_size, D, 1);
 
     matrix_own(&model->E, vocab_size, D);
     matrix_own(&model->dE, vocab_size, D);
@@ -354,11 +384,19 @@ Model *model_create(int vocab_size, int context_size, int hidden_size)
     matrix_fill(&model->position_dw, 0.0f);
     matrix_fill(&model->position_db, 0.0f);
 
-    printf("entrada %d\n", input);
-    printf("W1 (%d, %d)\n", model->w1.rows, model->w1.cols);
-    printf("W2 (%d, %d)\n", model->w2.rows, model->w2.cols);
+    if (print_dimensions)
+    {
+        printf("entrada %d\n", input);
+        printf("W1 (%d, %d)\n", model->w1.rows, model->w1.cols);
+        printf("W2 (%d, %d)\n", model->w2.rows, model->w2.cols);
+    }
 
     return model;
+}
+
+Model *model_create_with_width(int vocab_size, int context_size, int hidden_size, int D)
+{
+    return create_model(vocab_size, context_size, hidden_size, D, 1);
 }
 
 void model_free(Model *model)
@@ -372,6 +410,18 @@ void model_free(Model *model)
     attention_head_free(&model->attention2);
     feed_forward_free(&model->feed_forward1);
     feed_forward_free(&model->feed_forward2);
+    for (int b = 0; b < model->extra_block_count; b++)
+    {
+        ExtraTransformerBlock *block = &model->extra_blocks[b];
+        attention_head_free(&block->attention);
+        feed_forward_free(&block->feed_forward);
+        for (int i = 0; i < ATTENTION_PARAMETER_COUNT; i++)
+        {
+            matrix_release(&block->first_moment[i]);
+            matrix_release(&block->second_moment[i]);
+        }
+    }
+    free(model->extra_blocks);
 
     matrix_release(&model->w1);
     matrix_release(&model->dw1);
@@ -446,6 +496,7 @@ void model_enable_position_embeddings(Model *model)
         exit(EXIT_FAILURE);
     }
 
+    int D = model->E.cols;
     matrix_own(&model->position_embeddings, model->context, D);
     matrix_own(&model->dPositionEmbeddings, model->context, D);
     own_moment_pair(&model->mPositionEmbeddings, &model->vPositionEmbeddings,
@@ -463,13 +514,68 @@ void model_enable_feed_forward(Model *model)
         exit(EXIT_FAILURE);
     }
 
-    feed_forward_init(&model->feed_forward1, model->context, D);
-    feed_forward_init(&model->feed_forward2, model->context, D);
+    feed_forward_init(&model->feed_forward1, model->context, model->E.cols);
+    feed_forward_init(&model->feed_forward2, model->context, model->E.cols);
     model->architecture = MODEL_ARCH_FEED_FORWARD;
+}
+
+static int valid_multi_head_shape(int width, int blocks)
+{
+    return (width == MODEL_SLM8_WIDTH && (blocks == 2 || blocks == 3 || blocks == MODEL_SLM9_BLOCKS)) ||
+           (width == MODEL_SLMX_WIDTH && blocks == MODEL_SLM9_BLOCKS);
+}
+
+void model_enable_multi_head(Model *model, int block_count)
+{
+    if (model == NULL || model->architecture != MODEL_ARCH_FEED_FORWARD ||
+        !valid_multi_head_shape(model->E.cols, block_count))
+    {
+        fprintf(stderr, "model_enable_multi_head: unsupported width or block count\n");
+        exit(EXIT_FAILURE);
+    }
+
+    int heads = block_count == MODEL_SLM9_BLOCKS ? MODEL_SLM9_HEADS : 4;
+    attention_head *blocks[] = {&model->attention1, &model->attention2};
+    for (size_t i = 0; i < sizeof blocks / sizeof blocks[0]; i++)
+    {
+        attention_head *block = blocks[i];
+        matrix_release(&block->scores);
+        matrix_release(&block->attention);
+        matrix_own(&block->scores, heads * model->context, model->context);
+        matrix_own(&block->attention, heads * model->context, model->context);
+        block->num_heads = heads;
+    }
+    model->extra_block_count = block_count - 2;
+    if (model->extra_block_count > 0)
+    {
+        model->extra_blocks = calloc((size_t)model->extra_block_count, sizeof *model->extra_blocks);
+        if (model->extra_blocks == NULL)
+        {
+            fprintf(stderr, "model_enable_multi_head: could not allocate extra blocks\n");
+            exit(EXIT_FAILURE);
+        }
+    }
+    for (int b = 0; b < model->extra_block_count; b++)
+    {
+        ExtraTransformerBlock *block = &model->extra_blocks[b];
+        int width = model->E.cols;
+        attention_head_create(&block->attention, model->context, width, heads);
+        feed_forward_init(&block->feed_forward, model->context, width);
+        for (int i = 0; i < ATTENTION_PARAMETER_COUNT; i++)
+            own_moment_pair(&block->first_moment[i], &block->second_moment[i],
+                            i < 4 ? width : 1, width);
+    }
+    model->architecture = model->E.cols == MODEL_SLMX_WIDTH ? MODEL_ARCH_SLMX : MODEL_ARCH_MULTI_HEAD;
+}
+
+int model_block_count(const Model *model)
+{
+    return 2 + model->extra_block_count;
 }
 
 void model_embed_window(const Model *model, const int *ids, matrix *input)
 {
+    int D = model->E.cols;
     for (int t = 0; t < model->context; t++)
     {
         size_t row = (size_t)t * D;
@@ -487,6 +593,7 @@ void model_embed_window(const Model *model, const int *ids, matrix *input)
 
 void model_forward(Model *model, matrix *input)
 {
+    int D = model->E.cols;
     matrix sequence = {model->context, D, input->data};
     matrix_copy(&model->input_sequence, &sequence);
     attention_forward(&model->attention1, &sequence, &model->attention1.output);
@@ -512,8 +619,30 @@ void model_forward(Model *model, matrix *input)
     activations_softmax(&model->z2, &model->probs);
 }
 
+typedef struct {
+    attention_head *attention;
+    FeedForward *feed_forward;
+} PositionBlock;
+
+static int position_blocks(Model *model, PositionBlock blocks[MODEL_SLM9_BLOCKS])
+{
+    int with_feed_forward = has_feed_forward(model->architecture);
+    blocks[0] = (PositionBlock){&model->attention1, with_feed_forward ? &model->feed_forward1 : NULL};
+    blocks[1] = (PositionBlock){&model->attention2, with_feed_forward ? &model->feed_forward2 : NULL};
+    for (int b = 0; b < model->extra_block_count; b++)
+        blocks[b + 2] = (PositionBlock){&model->extra_blocks[b].attention,
+                                      &model->extra_blocks[b].feed_forward};
+    return model_block_count(model);
+}
+
+static matrix *position_block_output(const PositionBlock *block)
+{
+    return block->feed_forward != NULL ? block->feed_forward->output : &block->attention->output;
+}
+
 void model_forward_positions(Model *model, const matrix *input_sequence)
 {
+    int D = model->E.cols;
     if (input_sequence->rows != model->context || input_sequence->cols != D)
     {
         fprintf(stderr, "model_forward_positions: input must have shape (C, D)\n");
@@ -522,19 +651,16 @@ void model_forward_positions(Model *model, const matrix *input_sequence)
 
     memcpy(model->input_sequence.data, input_sequence->data,
            (size_t)model->context * D * sizeof *model->input_sequence.data);
-    attention_forward(&model->attention1, &model->input_sequence, &model->attention1.output);
-    matrix *second_attention_input = &model->attention1.output;
-    if (model->architecture == MODEL_ARCH_FEED_FORWARD)
+    PositionBlock blocks[MODEL_SLM9_BLOCKS];
+    int count = position_blocks(model, blocks);
+    matrix *sequence = &model->input_sequence;
+    for (int b = 0; b < count; b++)
     {
-        feed_forward_run(&model->feed_forward1, second_attention_input);
-        second_attention_input = model->feed_forward1.output;
-    }
-    attention_forward(&model->attention2, second_attention_input, &model->attention2.output);
-    const matrix *projection_input = &model->attention2.output;
-    if (model->architecture == MODEL_ARCH_FEED_FORWARD)
-    {
-        feed_forward_run(&model->feed_forward2, projection_input);
-        projection_input = model->feed_forward2.output;
+        PositionBlock *block = &blocks[b];
+        attention_forward(block->attention, sequence, &block->attention->output);
+        if (block->feed_forward != NULL)
+            feed_forward_run(block->feed_forward, &block->attention->output);
+        sequence = position_block_output(block);
     }
 
     for (int t = 0; t < model->context; t++)
@@ -543,7 +669,7 @@ void model_forward_positions(Model *model, const matrix *input_sequence)
         {
             float logit = model->position_b.data[v];
             for (int d = 0; d < D; d++)
-                logit += projection_input->data[(size_t)t * D + d] *
+                logit += sequence->data[(size_t)t * D + d] *
                          model->position_w.data[(size_t)d * model->vocab_size + v];
             model->position_logits.data[(size_t)t * model->vocab_size + v] = logit;
         }
@@ -607,27 +733,29 @@ static void model_zero_position_gradients(Model *model)
     matrix_fill(&model->dE, 0.0f);
     if (has_position_embeddings(model->architecture))
         matrix_fill(&model->dPositionEmbeddings, 0.0f);
-    if (model->architecture == MODEL_ARCH_FEED_FORWARD)
+    PositionBlock blocks[MODEL_SLM9_BLOCKS];
+    int count = position_blocks(model, blocks);
+    for (int b = 0; b < count; b++)
     {
-        feed_forward_zero_gradients(&model->feed_forward1);
-        feed_forward_zero_gradients(&model->feed_forward2);
+        attention_zero_gradients(blocks[b].attention);
+        if (blocks[b].feed_forward != NULL)
+            feed_forward_zero_gradients(blocks[b].feed_forward);
     }
-    attention_zero_gradients(&model->attention1);
-    attention_zero_gradients(&model->attention2);
 }
 
 static int model_accumulate_position_gradients(Model *model, const matrix *input,
                                                const int *input_ids,
                                                const int *target_ids, double *loss_sum)
 {
+    int D = model->E.cols;
     float losses[model->context];
     model_forward_positions(model, input);
     if (!model_position_losses(model, target_ids, losses))
         return 0;
 
-    int with_feed_forward = model->architecture == MODEL_ARCH_FEED_FORWARD;
-    const matrix *projection_input = with_feed_forward
-        ? model->feed_forward2.output : &model->attention2.output;
+    PositionBlock blocks[MODEL_SLM9_BLOCKS];
+    int count = position_blocks(model, blocks);
+    const matrix *projection_input = position_block_output(&blocks[count - 1]);
     matrix_fill(&model->dinput_sequence, 0.0f);
     for (int t = 0; t < model->context; t++)
     {
@@ -649,116 +777,139 @@ static int model_accumulate_position_gradients(Model *model, const matrix *input
         *loss_sum += losses[t];
     }
 
-    if (with_feed_forward)
+    matrix *gradient = &model->dinput_sequence;
+    matrix *scratch = &model->dx_sequence;
+    for (int b = count - 1; b >= 0; b--)
     {
-        feed_forward_backward(&model->feed_forward2, &model->attention2.output,
-                              &model->dinput_sequence, &model->dx_sequence);
-        attention_backward(&model->attention2, model->feed_forward1.output,
-                           &model->dx_sequence, &model->dinput_sequence);
-        feed_forward_backward(&model->feed_forward1, &model->attention1.output,
-                              &model->dinput_sequence, &model->dx_sequence);
+        PositionBlock *block = &blocks[b];
+        if (block->feed_forward != NULL)
+        {
+            feed_forward_backward(block->feed_forward, &block->attention->output, gradient, scratch);
+            matrix *swap = gradient;
+            gradient = scratch;
+            scratch = swap;
+        }
+        matrix *block_input = b == 0 ? &model->input_sequence : position_block_output(&blocks[b - 1]);
+        attention_backward(block->attention, block_input, gradient, scratch);
+        matrix *swap = gradient;
+        gradient = scratch;
+        scratch = swap;
     }
-    else
-        attention_backward(&model->attention2, &model->attention1.output,
-                           &model->dinput_sequence, &model->dx_sequence);
-    attention_backward(&model->attention1, &model->input_sequence,
-                       &model->dx_sequence, &model->dinput_sequence);
     for (int t = 0; t < model->context; t++)
     {
         int id = input_ids[t];
         for (int d = 0; d < D; d++)
         {
             model->dE.data[(size_t)id * D + d] +=
-                model->dinput_sequence.data[(size_t)t * D + d];
+                gradient->data[(size_t)t * D + d];
             if (has_position_embeddings(model->architecture))
                 model->dPositionEmbeddings.data[(size_t)t * D + d] +=
-                    model->dinput_sequence.data[(size_t)t * D + d];
+                    gradient->data[(size_t)t * D + d];
         }
     }
     return 1;
 }
 
-static void update_feed_forward(FeedForward *block, float learning_rate,
-                                size_t divisor, unsigned long long step, optimizer_kind optimizer)
+typedef struct {
+    matrix *weight;
+    matrix *gradient;
+    matrix *first_moment;
+    matrix *second_moment;
+} TrainingParameter;
+
+enum { MAX_POSITION_PARAMETERS = 4 + MODEL_SLM9_BLOCKS *
+                                  (ATTENTION_PARAMETER_COUNT + FF_PARAMETER_COUNT) };
+
+static size_t position_parameters(Model *model, TrainingParameter *parameters)
 {
-    for (int i = 0; i < FF_PARAMETER_COUNT; i++)
+    size_t count = 0;
+    parameters[count++] = (TrainingParameter){&model->position_w, &model->position_dw,
+        &model->mPositionW, &model->vPositionW};
+    parameters[count++] = (TrainingParameter){&model->position_b, &model->position_db,
+        &model->mPositionB, &model->vPositionB};
+    parameters[count++] = (TrainingParameter){&model->E, &model->dE, &model->mE, &model->vE};
+    if (has_position_embeddings(model->architecture))
+        parameters[count++] = (TrainingParameter){&model->position_embeddings,
+            &model->dPositionEmbeddings, &model->mPositionEmbeddings, &model->vPositionEmbeddings};
+    if (has_feed_forward(model->architecture))
     {
-        FeedForwardParameter *p = &block->parameters[i];
-        update_parameter(p->value, p->gradient, p->first_moment, p->second_moment,
-                         learning_rate, divisor, step, optimizer);
+        PositionBlock blocks[MODEL_SLM9_BLOCKS];
+        int block_count = position_blocks(model, blocks);
+        for (int b = 0; b < block_count; b++)
+            for (int i = 0; i < FF_PARAMETER_COUNT; i++)
+            {
+                FeedForwardParameter *p = &blocks[b].feed_forward->parameters[i];
+                parameters[count++] = (TrainingParameter){p->value, p->gradient,
+                    p->first_moment, p->second_moment};
+            }
     }
+
+    /* Both blocks have the same slots, including their separate Adam moments. */
+#define ATTENTION_PARAMETER(block, name) \
+    parameters[count++] = (TrainingParameter){&model->attention##block.name, \
+        &model->attention##block.d##name, &model->m##name##block, &model->v##name##block}
+#define ATTENTION_PARAMETERS(block) \
+    ATTENTION_PARAMETER(block, Wq); \
+    ATTENTION_PARAMETER(block, Wk); \
+    ATTENTION_PARAMETER(block, Wv); \
+    ATTENTION_PARAMETER(block, Wo); \
+    ATTENTION_PARAMETER(block, bq); \
+    ATTENTION_PARAMETER(block, bk); \
+    ATTENTION_PARAMETER(block, bv); \
+    ATTENTION_PARAMETER(block, bo); \
+    ATTENTION_PARAMETER(block, norm_scale); \
+    ATTENTION_PARAMETER(block, norm_bias)
+
+    ATTENTION_PARAMETERS(1);
+    ATTENTION_PARAMETERS(2);
+#undef ATTENTION_PARAMETERS
+#undef ATTENTION_PARAMETER
+    for (int b = 0; b < model->extra_block_count; b++)
+    {
+        ExtraTransformerBlock *block = &model->extra_blocks[b];
+        attention_head *head = &block->attention;
+        matrix *weights[] = {&head->Wq, &head->Wk, &head->Wv, &head->Wo,
+            &head->bq, &head->bk, &head->bv, &head->bo, &head->norm_scale, &head->norm_bias};
+        matrix *gradients[] = {&head->dWq, &head->dWk, &head->dWv, &head->dWo,
+            &head->dbq, &head->dbk, &head->dbv, &head->dbo, &head->dnorm_scale, &head->dnorm_bias};
+        for (int i = 0; i < ATTENTION_PARAMETER_COUNT; i++)
+            parameters[count++] = (TrainingParameter){weights[i], gradients[i],
+                &block->first_moment[i], &block->second_moment[i]};
+    }
+    return count;
+}
+
+size_t model_slmx_parameter_views(Model *model, matrix **views, size_t capacity)
+{
+    if (model == NULL || model->architecture != MODEL_ARCH_SLMX)
+        return 0;
+    TrainingParameter parameters[MAX_POSITION_PARAMETERS];
+    size_t count = position_parameters(model, parameters);
+    if (views == NULL || capacity < count)
+        return 0;
+    for (size_t i = 0; i < count; i++)
+        views[i] = parameters[i].weight;
+    return count;
 }
 
 static void model_apply_position_descent(Model *model, float learning_rate,
                                          size_t target_count)
 {
-    size_t divisor = target_count;
+    TrainingParameter parameters[MAX_POSITION_PARAMETERS];
+    size_t count = position_parameters(model, parameters);
     if (model->optimizer == OPTIMIZER_ADAM)
         model->adam_step++;
-    unsigned long long step = model->adam_step;
-    update_parameter(&model->position_w, &model->position_dw,
-                     &model->mPositionW, &model->vPositionW,
-                     learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->position_b, &model->position_db,
-                     &model->mPositionB, &model->vPositionB,
-                     learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->E, &model->dE, &model->mE, &model->vE,
-                     learning_rate, divisor, step, model->optimizer);
-    if (has_position_embeddings(model->architecture))
-        update_parameter(&model->position_embeddings, &model->dPositionEmbeddings,
-                         &model->mPositionEmbeddings, &model->vPositionEmbeddings,
-                         learning_rate, divisor, step, model->optimizer);
-    if (model->architecture == MODEL_ARCH_FEED_FORWARD)
+    for (size_t i = 0; i < count; i++)
     {
-        update_feed_forward(&model->feed_forward1, learning_rate, divisor, step, model->optimizer);
-        update_feed_forward(&model->feed_forward2, learning_rate, divisor, step, model->optimizer);
+        TrainingParameter *p = &parameters[i];
+        update_parameter(p->weight, p->gradient, p->first_moment, p->second_moment,
+                         learning_rate, target_count, model->adam_step, model->optimizer);
     }
-
-    update_parameter(&model->attention1.Wq, &model->attention1.dWq,
-                     &model->mWq1, &model->vWq1, learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->attention1.Wk, &model->attention1.dWk,
-                     &model->mWk1, &model->vWk1, learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->attention1.Wv, &model->attention1.dWv,
-                     &model->mWv1, &model->vWv1, learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->attention1.Wo, &model->attention1.dWo,
-                     &model->mWo1, &model->vWo1, learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->attention1.bq, &model->attention1.dbq,
-                     &model->mbq1, &model->vbq1, learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->attention1.bk, &model->attention1.dbk,
-                     &model->mbk1, &model->vbk1, learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->attention1.bv, &model->attention1.dbv,
-                     &model->mbv1, &model->vbv1, learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->attention1.bo, &model->attention1.dbo,
-                     &model->mbo1, &model->vbo1, learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->attention1.norm_scale, &model->attention1.dnorm_scale,
-                     &model->mnorm_scale1, &model->vnorm_scale1, learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->attention1.norm_bias, &model->attention1.dnorm_bias,
-                     &model->mnorm_bias1, &model->vnorm_bias1, learning_rate, divisor, step, model->optimizer);
-
-    update_parameter(&model->attention2.Wq, &model->attention2.dWq,
-                     &model->mWq2, &model->vWq2, learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->attention2.Wk, &model->attention2.dWk,
-                     &model->mWk2, &model->vWk2, learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->attention2.Wv, &model->attention2.dWv,
-                     &model->mWv2, &model->vWv2, learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->attention2.Wo, &model->attention2.dWo,
-                     &model->mWo2, &model->vWo2, learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->attention2.bq, &model->attention2.dbq,
-                     &model->mbq2, &model->vbq2, learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->attention2.bk, &model->attention2.dbk,
-                     &model->mbk2, &model->vbk2, learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->attention2.bv, &model->attention2.dbv,
-                     &model->mbv2, &model->vbv2, learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->attention2.bo, &model->attention2.dbo,
-                     &model->mbo2, &model->vbo2, learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->attention2.norm_scale, &model->attention2.dnorm_scale,
-                     &model->mnorm_scale2, &model->vnorm_scale2, learning_rate, divisor, step, model->optimizer);
-    update_parameter(&model->attention2.norm_bias, &model->attention2.dnorm_bias,
-                     &model->mnorm_bias2, &model->vnorm_bias2, learning_rate, divisor, step, model->optimizer);
 }
 
 void model_compute_step(Model *model, int target_id, int* input_ids)
 {
+    int D = model->E.cols;
 
     // ------ Compute gradients ------
     matrix_copy(&model->dz2, &model->probs);
@@ -913,7 +1064,7 @@ int model_eval_losses(Model *model, const corpus *data, size_t max_windows,
     int input_ids[model->context];
     int target_ids[model->context];
     int legacy_target_id;
-    matrix *input = matrix_create(model->context, D);
+    matrix *input = matrix_create(model->context, model->E.cols);
     double loss_sum = 0.0;
     double last_position_sum = 0.0;
 
@@ -995,14 +1146,180 @@ int model_eval_loss(Model *model, const corpus *data, size_t max_windows,
     return ok;
 }
 
-int model_train_steps(Model *model, const corpus *data, int steps, float learning_rate,
-                      int log_every, int batch_size, double *mean_loss)
+typedef struct {
+    Model *model;
+    matrix *input;
+    TrainingParameter parameters[MAX_POSITION_PARAMETERS];
+    double loss;
+    int ok;
+} TrainWorker;
+
+struct ModelTrainPool {
+    Model *owner;
+    int batch_size;
+    int worker_count;
+    size_t parameter_count;
+    TrainingParameter parameters[MAX_POSITION_PARAMETERS];
+    TrainWorker *workers;
+    int *input_ids;
+    int *target_ids;
+};
+
+void model_train_pool_free(ModelTrainPool *pool)
+{
+    if (pool == NULL)
+        return;
+    if (pool->workers != NULL)
+        for (int i = 0; i < pool->worker_count; i++)
+        {
+            model_free(pool->workers[i].model);
+            if (pool->workers[i].input != NULL)
+                matrix_free(pool->workers[i].input);
+        }
+    free(pool->workers);
+    free(pool->input_ids);
+    free(pool->target_ids);
+    free(pool);
+}
+
+ModelTrainPool *model_train_pool_create(Model *model, int batch_size, int workers)
+{
+#ifndef _OPENMP
+    (void)model;
+    (void)batch_size;
+    (void)workers;
+    fprintf(stderr, "Parallel training requires an OpenMP build.\n");
+    return NULL;
+#else
+    if (workers < 1 || batch_size < 1 || !has_feed_forward(model->architecture) ||
+        (size_t)batch_size > SIZE_MAX / sizeof(int) / (size_t)model->context)
+    {
+        fprintf(stderr, "Invalid parallel training configuration.\n");
+        return NULL;
+    }
+
+    ModelTrainPool *pool = calloc(1, sizeof *pool);
+    if (pool == NULL)
+        goto failed;
+    pool->owner = model;
+    pool->batch_size = batch_size;
+    pool->worker_count = workers < batch_size ? workers : batch_size;
+    size_t entries = (size_t)batch_size * model->context;
+    pool->workers = calloc((size_t)pool->worker_count, sizeof *pool->workers);
+    pool->input_ids = malloc(entries * sizeof *pool->input_ids);
+    pool->target_ids = malloc(entries * sizeof *pool->target_ids);
+    if (pool->workers == NULL || pool->input_ids == NULL || pool->target_ids == NULL)
+        goto failed;
+
+    pool->parameter_count = position_parameters(model, pool->parameters);
+    for (int i = 0; i < pool->worker_count; i++)
+    {
+        TrainWorker *worker = &pool->workers[i];
+        worker->model = create_model(model->vocab_size, model->context, model->hidden,
+                                     model->E.cols, 0);
+        model_enable_position_embeddings(worker->model);
+        model_enable_feed_forward(worker->model);
+        if (model->architecture == MODEL_ARCH_MULTI_HEAD || model->architecture == MODEL_ARCH_SLMX)
+            model_enable_multi_head(worker->model, model_block_count(model));
+        position_parameters(worker->model, worker->parameters);
+        worker->input = matrix_create(model->context, model->E.cols);
+    }
+    return pool;
+
+failed:
+    fprintf(stderr, "Could not allocate parallel training buffers.\n");
+    model_train_pool_free(pool);
+    return NULL;
+#endif
+}
+
+static int sample_training_window(const Model *model, const corpus *data,
+                                  int *input_ids, int *target_ids)
+{
+    if (!corpus_sample_token_sequences(data, model->context, input_ids, target_ids))
+        return 0;
+    for (int t = 0; t < model->context; t++)
+        if (input_ids[t] < 0 || input_ids[t] >= model->vocab_size ||
+            target_ids[t] < 0 || target_ids[t] >= model->vocab_size)
+        {
+            fprintf(stderr, "model_train_steps: token ID is outside the model vocabulary\n");
+            return 0;
+        }
+    return 1;
+}
+
+static int accumulate_parallel_batch(ModelTrainPool *pool, const corpus *data, double *loss)
+{
+    int context = pool->owner->context;
+    int workers = pool->worker_count;
+    for (int w = 0; w < pool->batch_size; w++)
+    {
+        size_t row = (size_t)w * context;
+        if (!sample_training_window(pool->owner, data,
+                                    pool->input_ids + row, pool->target_ids + row))
+            return 0;
+    }
+
+    /* A logical worker owns a contiguous slice even if OpenMP uses fewer threads. */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(workers)
+#endif
+    for (int i = 0; i < workers; i++)
+    {
+        TrainWorker *worker = &pool->workers[i];
+        for (size_t p = 0; p < pool->parameter_count; p++)
+            matrix_copy(worker->parameters[p].weight, pool->parameters[p].weight);
+        model_zero_position_gradients(worker->model);
+        worker->loss = 0.0;
+        worker->ok = 1;
+        int first = (int)((uint64_t)i * pool->batch_size / workers);
+        int end = (int)(((uint64_t)i + 1) * pool->batch_size / workers);
+        for (int w = first; w < end; w++)
+        {
+            size_t row = (size_t)w * context;
+            const int *input = pool->input_ids + row;
+            const int *targets = pool->target_ids + row;
+            model_embed_window(worker->model, input, worker->input);
+            if (!model_accumulate_position_gradients(worker->model, worker->input,
+                                                     input, targets, &worker->loss))
+            {
+                worker->ok = 0;
+                break;
+            }
+        }
+    }
+
+    for (int i = 0; i < workers; i++)
+        if (!pool->workers[i].ok)
+        {
+            fprintf(stderr, "model_train_steps: NaN or infinite loss\n");
+            return 0;
+        }
+    *loss = 0.0;
+    for (int i = 0; i < workers; i++)
+    {
+        const TrainWorker *worker = &pool->workers[i];
+        for (size_t p = 0; p < pool->parameter_count; p++)
+            matrix_accumulate(pool->parameters[p].gradient, worker->parameters[p].gradient);
+        *loss += worker->loss;
+    }
+    return 1;
+}
+
+int model_train_steps_with_pool(Model *model, const corpus *data, int steps, float learning_rate,
+                               int log_every, int batch_size, double *mean_loss,
+                               ModelTrainPool *pool)
 {
     if (mean_loss != NULL)
         *mean_loss = 0.0;
     if (batch_size <= 0)
     {
         fprintf(stderr, "model_train_steps: batch_size must be positive\n");
+        return 0;
+    }
+    if (pool != NULL && (pool->owner != model || pool->batch_size != batch_size))
+    {
+        fprintf(stderr, "model_train_steps: parallel buffers do not match model or batch size\n");
         return 0;
     }
     if (model->vocab_size != BPE_BASE_VOCAB_SIZE + data->bpe.merge_count ||
@@ -1018,7 +1335,7 @@ int model_train_steps(Model *model, const corpus *data, int steps, float learnin
     double total_loss = 0.0;
     size_t interval_targets = 0;
     size_t total_targets = 0;
-    matrix *input = matrix_create(model->context, D);
+    matrix *input = matrix_create(model->context, model->E.cols);
     int positional = model->architecture != MODEL_ARCH_LEGACY_FLAT;
     size_t targets_per_window = positional ? (size_t)model->context : 1;
     if (positional)
@@ -1028,23 +1345,20 @@ int model_train_steps(Model *model, const corpus *data, int steps, float learnin
 
     for (int i = 0; i < steps; i++)
     {
-        for (int w = 0; w < batch_size; w++)
+        double batch_loss = 0.0;
+        if (pool != NULL)
         {
-            if (!corpus_sample_token_sequences(data, model->context,
-                                               input_ids, target_ids))
-            {
+            if (!accumulate_parallel_batch(pool, data, &batch_loss))
                 goto fail;
-            }
-            int valid_ids = 1;
-            for (int t = 0; t < model->context; t++)
-                if (input_ids[t] < 0 || input_ids[t] >= model->vocab_size ||
-                    target_ids[t] < 0 || target_ids[t] >= model->vocab_size)
-                    valid_ids = 0;
-            if (!valid_ids)
-            {
-                fprintf(stderr, "model_train_steps: token ID is outside the model vocabulary\n");
+            interval_loss += batch_loss;
+            total_loss += batch_loss;
+            interval_targets += (size_t)batch_size * targets_per_window;
+            total_targets += (size_t)batch_size * targets_per_window;
+        }
+        for (int w = 0; pool == NULL && w < batch_size; w++)
+        {
+            if (!sample_training_window(model, data, input_ids, target_ids))
                 goto fail;
-            }
             model_embed_window(model, input_ids, input);
             double window_loss = 0.0;
             if (positional)
@@ -1104,31 +1418,41 @@ fail:
     return 0;
 }
 
-static int valid_model_dims(const int32_t dims[3])
+int model_train_steps(Model *model, const corpus *data, int steps, float learning_rate,
+                      int log_every, int batch_size, double *mean_loss)
+{
+    return model_train_steps_with_pool(model, data, steps, learning_rate, log_every, batch_size,
+                                       mean_loss, NULL);
+}
+
+static int valid_model_dims(const int32_t dims[3], int width)
 {
     return dims[0] >= BPE_BASE_VOCAB_SIZE && dims[0] <= BPE_MAX_VOCAB_SIZE &&
-           valid_matrix_sizes(dims[0], dims[1], dims[2]);
+           valid_matrix_sizes(dims[0], dims[1], dims[2], width);
 }
 
 static int checkpoint_size_matches(FILE *file, const int32_t dims[3],
-                                   model_architecture architecture)
+                                   model_architecture architecture, uint64_t D, int blocks,
+                                   int tagged_header)
 {
     uint64_t v = dims[0], c = dims[1], h = dims[2];
-    uint64_t attention_weights = 2 * (4 * D * D + 6 * D);
+    uint64_t attention_weights = blocks * (4 * D * D + 6 * D);
     uint64_t model_weights = architecture == MODEL_ARCH_LEGACY_FLAT
         ? c * D * h + h + h * v + v
         : D * v + v;
     uint64_t position_embeddings = has_position_embeddings(architecture)
         ? c * D : 0;
     uint64_t floats = v * D + attention_weights + model_weights + position_embeddings;
-    if (architecture == MODEL_ARCH_FEED_FORWARD)
+    if (has_feed_forward(architecture))
     {
         uint64_t ff_hidden = FF_EXPANSION * D;
-        floats += 2 * (2 * D * ff_hidden + ff_hidden + D);
+        floats += blocks * (2 * D * ff_hidden + ff_hidden + D);
     }
     uint64_t expected = MODEL_FILE_MARK_SIZE + 3 * sizeof(int32_t) +
                         (v - BPE_BASE_VOCAB_SIZE) * 2 * sizeof(int32_t) +
                         floats * sizeof(float);
+    if (tagged_header)
+        expected += sizeof(int32_t);
 #ifdef _WIN32
     __int64 payload_start = _ftelli64(file);
     if (payload_start < 0 || _fseeki64(file, 0, SEEK_END) != 0)
@@ -1214,12 +1538,18 @@ static FILE *open_checkpoint_temp(const char *path)
 
 int model_save(const Model *model, const corpus *data, const char *path)
 {
+    int D = model->E.cols;
     int32_t dims[3] = {
         (int32_t)model->vocab_size,
         (int32_t)model->context,
         (int32_t)model->hidden
     };
-    if (path == NULL || !valid_model_dims(dims) ||
+    if (path == NULL || !valid_model_dims(dims, D) ||
+        (D != MODEL_LEGACY_WIDTH && !has_feed_forward(model->architecture)) ||
+        ((D == MODEL_SLMX_WIDTH) != (model->architecture == MODEL_ARCH_SLMX)) ||
+        (model->architecture == MODEL_ARCH_MULTI_HEAD &&
+         (D != MODEL_SLM8_WIDTH || !valid_multi_head_shape(D, model_block_count(model)))) ||
+        (model->architecture == MODEL_ARCH_SLMX && model_block_count(model) != MODEL_SLM9_BLOCKS) ||
         data->bpe.merge_count != dims[0] - BPE_BASE_VOCAB_SIZE)
     {
         fprintf(stderr, "model_save: invalid path, dimensions or BPE vocabulary\n");
@@ -1262,7 +1592,14 @@ int model_save(const Model *model, const corpus *data, const char *path)
         mark = MODEL_FILE_MARK_POSITIONAL_EMBEDDINGS;
         break;
     case MODEL_ARCH_FEED_FORWARD:
-        mark = MODEL_FILE_MARK_FEED_FORWARD;
+        mark = D == MODEL_SLM8_WIDTH ? MODEL_FILE_MARK_FEED_FORWARD_WIDE
+                                    : MODEL_FILE_MARK_FEED_FORWARD;
+        break;
+    case MODEL_ARCH_MULTI_HEAD:
+        mark = MODEL_FILE_MARK_MULTI_HEAD;
+        break;
+    case MODEL_ARCH_SLMX:
+        mark = MODEL_FILE_MARK_SLMX;
         break;
     default:
         fclose(file);
@@ -1282,9 +1619,13 @@ int model_save(const Model *model, const corpus *data, const char *path)
         fprintf(stderr, "model_save: position embeddings are missing or have invalid dimensions\n");
         return 0;
     }
-    /* SLM8 appends the two feed-forward blocks to the SLM7 payload. */
-    int ok = fwrite(mark, 1, MODEL_FILE_MARK_SIZE, file) == MODEL_FILE_MARK_SIZE
-        && fwrite(dims, sizeof *dims, 3, file) == 3
+    int ok = fwrite(mark, 1, MODEL_FILE_MARK_SIZE, file) == MODEL_FILE_MARK_SIZE;
+    if (ok && model->architecture == MODEL_ARCH_MULTI_HEAD && model->extra_block_count > 0)
+    {
+        int32_t tag = model_block_count(model) == 3 ? slm9_three_block_tag : slm9_six_block_tag;
+        ok = fwrite(&tag, sizeof tag, 1, file) == 1;
+    }
+    ok = ok && fwrite(dims, sizeof *dims, 3, file) == 3
         && write_merges(file, &data->bpe)
         && write_matrix(file, &model->E)
         && write_attention(file, &model->attention1)
@@ -1297,9 +1638,12 @@ int model_save(const Model *model, const corpus *data, const char *path)
              write_matrix(file, &model->w2) && write_matrix(file, &model->b2);
     if (ok && has_position_embeddings(model->architecture))
         ok = write_matrix(file, &model->position_embeddings);
-    if (ok && model->architecture == MODEL_ARCH_FEED_FORWARD)
+    if (ok && has_feed_forward(model->architecture))
         ok = write_feed_forward(file, &model->feed_forward1) &&
              write_feed_forward(file, &model->feed_forward2);
+    for (int b = 0; ok && b < model->extra_block_count; b++)
+        ok = write_attention(file, &model->extra_blocks[b].attention) &&
+             write_feed_forward(file, &model->extra_blocks[b].feed_forward);
 
     if (fclose(file) != 0)
         ok = 0;
@@ -1352,6 +1696,7 @@ void model_load(const char *path, Model **model, corpus *data)
     char mark[MODEL_FILE_MARK_SIZE];
     size_t mark_length = fread(mark, 1, sizeof mark, file);
     model_architecture architecture;
+    int width = MODEL_LEGACY_WIDTH;
     if (mark_length == sizeof mark &&
         memcmp(mark, MODEL_FILE_MARK_POSITIONAL, sizeof mark) == 0)
         architecture = MODEL_ARCH_POSITIONAL;
@@ -1361,6 +1706,24 @@ void model_load(const char *path, Model **model, corpus *data)
     else if (mark_length == sizeof mark &&
              memcmp(mark, MODEL_FILE_MARK_FEED_FORWARD, sizeof mark) == 0)
         architecture = MODEL_ARCH_FEED_FORWARD;
+    else if (mark_length == sizeof mark &&
+             memcmp(mark, MODEL_FILE_MARK_FEED_FORWARD_WIDE, sizeof mark) == 0)
+    {
+        architecture = MODEL_ARCH_FEED_FORWARD;
+        width = MODEL_SLM8_WIDTH;
+    }
+    else if (mark_length == sizeof mark &&
+             memcmp(mark, MODEL_FILE_MARK_MULTI_HEAD, sizeof mark) == 0)
+    {
+        architecture = MODEL_ARCH_MULTI_HEAD;
+        width = MODEL_SLM8_WIDTH;
+    }
+    else if (mark_length == sizeof mark &&
+             memcmp(mark, MODEL_FILE_MARK_SLMX, sizeof mark) == 0)
+    {
+        architecture = MODEL_ARCH_SLMX;
+        width = MODEL_SLMX_WIDTH;
+    }
     else if (mark_length == sizeof mark &&
              memcmp(mark, MODEL_FILE_MARK_LEGACY, sizeof mark) == 0)
         architecture = MODEL_ARCH_LEGACY_FLAT;
@@ -1375,8 +1738,26 @@ void model_load(const char *path, Model **model, corpus *data)
     }
 
     int32_t dims[3];
-    if (fread(dims, sizeof *dims, 3, file) != 3 || !valid_model_dims(dims) ||
-        !checkpoint_size_matches(file, dims, architecture))
+    int blocks = architecture == MODEL_ARCH_SLMX ? MODEL_SLM9_BLOCKS : 2;
+    int tagged_header = 0;
+    int header_ok = fread(dims, sizeof *dims, 1, file) == 1;
+    if (header_ok && architecture == MODEL_ARCH_MULTI_HEAD &&
+        (dims[0] == slm9_three_block_tag || dims[0] == slm9_six_block_tag ||
+         dims[0] == slm9_width384_tag))
+    {
+        tagged_header = 1;
+        blocks = dims[0] == slm9_three_block_tag ? 3 : MODEL_SLM9_BLOCKS;
+        if (dims[0] == slm9_width384_tag)
+        {
+            width = MODEL_SLMX_WIDTH;
+            architecture = MODEL_ARCH_SLMX;
+        }
+        header_ok = fread(dims, sizeof *dims, 3, file) == 3;
+    }
+    else if (header_ok)
+        header_ok = fread(dims + 1, sizeof *dims, 2, file) == 2;
+    if (!header_ok || !valid_model_dims(dims, width) ||
+        !checkpoint_size_matches(file, dims, architecture, width, blocks, tagged_header))
     {
         fprintf(stderr, "model_load: bad sizes\n");
         fclose(file);
@@ -1391,13 +1772,15 @@ void model_load(const char *path, Model **model, corpus *data)
         return;
     }
 
-    Model *new_model = model_create(dims[0], dims[1], dims[2]);
+    Model *new_model = model_create_with_width(dims[0], dims[1], dims[2], width);
     if (has_position_embeddings(architecture))
         model_enable_position_embeddings(new_model);
     else
         new_model->architecture = architecture;
-    if (architecture == MODEL_ARCH_FEED_FORWARD)
+    if (has_feed_forward(architecture))
         model_enable_feed_forward(new_model);
+    if (architecture == MODEL_ARCH_MULTI_HEAD || architecture == MODEL_ARCH_SLMX)
+        model_enable_multi_head(new_model, blocks);
     int ok = read_matrix(file, &new_model->E)
         && read_attention(file, &new_model->attention1)
         && read_attention(file, &new_model->attention2);
@@ -1409,9 +1792,12 @@ void model_load(const char *path, Model **model, corpus *data)
              read_matrix(file, &new_model->w2) && read_matrix(file, &new_model->b2);
     if (ok && has_position_embeddings(architecture))
         ok = read_matrix(file, &new_model->position_embeddings);
-    if (ok && architecture == MODEL_ARCH_FEED_FORWARD)
+    if (ok && has_feed_forward(architecture))
         ok = read_feed_forward(file, &new_model->feed_forward1) &&
              read_feed_forward(file, &new_model->feed_forward2);
+    for (int b = 0; ok && b < new_model->extra_block_count; b++)
+        ok = read_attention(file, &new_model->extra_blocks[b].attention) &&
+             read_feed_forward(file, &new_model->extra_blocks[b].feed_forward);
     ok = ok && fgetc(file) == EOF && !ferror(file);
 
     if (fclose(file) != 0)

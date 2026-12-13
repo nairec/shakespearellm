@@ -28,9 +28,10 @@ static void own(matrix *m, int rows, int cols)
     free(created);
 }
 
-static void init_head(attention_head *head)
+static void init_head(attention_head *head, int heads)
 {
     head->C = CONTEXT;
+    head->num_heads = heads;
     own(&head->Wq, D, D);
     own(&head->Wk, D, D);
     own(&head->Wv, D, D);
@@ -39,8 +40,8 @@ static void init_head(attention_head *head)
     own(&head->bk, 1, D);
     own(&head->bv, 1, D);
     own(&head->bo, 1, D);
-    own(&head->scores, CONTEXT, CONTEXT);
-    own(&head->attention, CONTEXT, CONTEXT);
+    own(&head->scores, heads * CONTEXT, CONTEXT);
+    own(&head->attention, heads * CONTEXT, CONTEXT);
     own(&head->norm_scale, 1, D);
     own(&head->norm_bias, 1, D);
     own(&head->dWq, D, D);
@@ -102,17 +103,33 @@ static float objective(const matrix *output)
     return value;
 }
 
-static void test_causal_mask(void)
+static void test_causal_mask(int heads)
 {
     attention_head head = {0};
     matrix *input = matrix_create(CONTEXT, D);
     matrix *changed = matrix_create(CONTEXT, D);
-    init_head(&head);
+    init_head(&head, heads);
     for (int t = 0; t < CONTEXT; t++)
         for (int d = 0; d < D; d++)
             input->data[t * D + d] = 0.1f * (t + 1) + 0.02f * d;
 
     run_forward(&head, input);
+    int masked_and_normalized = 1;
+    for (int h = 0; h < heads; h++)
+        for (int t = 0; t < CONTEXT; t++)
+        {
+            float sum = 0.0f;
+            for (int i = 0; i < CONTEXT; i++)
+            {
+                float weight = head.attention.data[(h * CONTEXT + t) * CONTEXT + i];
+                if (i > t && weight != 0.0f)
+                    masked_and_normalized = 0;
+                sum += weight;
+            }
+            if (fabsf(sum - 1.0f) > 1e-6f)
+                masked_and_normalized = 0;
+        }
+    check(masked_and_normalized, "each head has its own normalized causal weights");
     float row0[D], row1[D];
     for (int d = 0; d < D; d++)
     {
@@ -158,13 +175,13 @@ static void test_causal_mask(void)
     matrix_free(changed);
 }
 
-static void test_wq_finite_difference(void)
+static void test_projection_gradients(int heads)
 {
     attention_head head = {0};
     matrix *input = matrix_create(CONTEXT, D);
     matrix *dout = matrix_create(CONTEXT, D);
     matrix *dinput = matrix_create(CONTEXT, D);
-    init_head(&head);
+    init_head(&head, heads);
     for (int t = 0; t < CONTEXT; t++)
         for (int d = 0; d < D; d++)
         {
@@ -177,26 +194,42 @@ static void test_wq_finite_difference(void)
     attention_zero_gradients(&head);
     attention_backward(&head, input, dout, dinput);
 
-    const int index = 2 * D + 5;
-    const float analytic = head.dWq.data[index];
-    const float original = head.Wq.data[index];
+    matrix *weights[] = {&head.Wq, &head.Wk, &head.Wv};
+    matrix *gradients[] = {&head.dWq, &head.dWk, &head.dWv};
+    int matches = 1;
+    int width = D / heads;
+    int extra = D % heads;
     const float epsilon = 0.01f;
-    head.Wq.data[index] = original + epsilon;
-    run_forward(&head, input);
-    float plus = objective(&head.output);
-    head.Wq.data[index] = original - epsilon;
-    run_forward(&head, input);
-    float minus = objective(&head.output);
-    head.Wq.data[index] = original;
-
-    /* objective() uses a fixed final-row weight; set dout to that same signal. */
-    float numeric = (plus - minus) / (2.0f * epsilon);
-    float denom = fmaxf(fabsf(analytic), fabsf(numeric));
-    float error = fabsf(analytic - numeric) / fmaxf(denom, 1e-7f);
-    printf("Wq finite difference: analytic %.7g numeric %.7g relative %.3g\n",
-           analytic, numeric, error);
-    check(fabsf(analytic) > 1e-6f && error < 1e-2f,
-          "Wq gradient matches finite differences");
+    for (int p = 0; p < 3; p++)
+        for (int h = 0, start = 0; h < heads; h++)
+        {
+            int end = start + width + (h < extra);
+            int index = start;
+            for (int row = 0; row < D; row++)
+                for (int d = start; d < end; d++)
+                    if (fabsf(gradients[p]->data[row * D + d]) >
+                        fabsf(gradients[p]->data[index]))
+                        index = row * D + d;
+            float analytic = gradients[p]->data[index];
+            float original = weights[p]->data[index];
+            weights[p]->data[index] = original + epsilon;
+            run_forward(&head, input);
+            float plus = objective(&head.output);
+            weights[p]->data[index] = original - epsilon;
+            run_forward(&head, input);
+            float minus = objective(&head.output);
+            weights[p]->data[index] = original;
+            float numeric = (plus - minus) / (2.0f * epsilon);
+            if (fabsf(analytic) < 1e-6f ||
+                fabsf(analytic - numeric) > 5e-5f + 0.01f * fabsf(analytic))
+            {
+                fprintf(stderr, "head %d projection %d: analytic %.7g, numeric %.7g\n",
+                        h, p, analytic, numeric);
+                matches = 0;
+            }
+            start = end;
+        }
+    check(matches, "Q, K and V gradients match finite differences in each head");
 
     free_head(&head);
     matrix_free(input);
@@ -206,8 +239,12 @@ static void test_wq_finite_difference(void)
 
 int main(void)
 {
-    test_causal_mask();
-    test_wq_finite_difference();
+    test_causal_mask(1);
+    test_causal_mask(4);
+    test_causal_mask(6);
+    test_projection_gradients(1);
+    test_projection_gradients(4);
+    test_projection_gradients(6);
     printf("%d failure(s)\n", failures);
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

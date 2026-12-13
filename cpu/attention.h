@@ -3,6 +3,7 @@
 
 typedef struct {
     size_t C; /* size of context */
+    int num_heads;
 
     matrix Wq; /* Query weights matrix (D, D) */
     matrix Wk; /* Key weight matrix (D, D) */
@@ -15,8 +16,8 @@ typedef struct {
     matrix bv; /* bias of value matrix */
     matrix bo; /* bias of output matrix */
 
-    matrix scores; /* (C, C) before softmax */
-    matrix attention; /* (C, C) after softmax */
+    matrix scores; /* (num_heads * C, C), one C x C slice per head */
+    matrix attention; /* Same shape as scores, after per-head softmax. */
 
     matrix norm_scale; /* gamma (scale), (1, D) */
     matrix norm_bias; /* beta (bias), (1, D)*/

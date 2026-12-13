@@ -11,6 +11,9 @@ estructura.md
 *.o
 *.obj
 *.pdb
+slmx_cuda.dll
+slmx_cuda.lib
+slmx_cuda.exp
 bin/
 
 # Pesos entrenados

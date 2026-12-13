@@ -48,14 +48,23 @@ void attention_apply_descent(attention_head *head, float learning_rate,
     subtract_scaled(&head->norm_bias, &head->dnorm_bias, step);
 }
 
+/* Distribute the remainder across the first heads so every channel is used. */
+static int head_start(int D, int heads, int h)
+{
+    int extra = D % heads;
+    return h * (D / heads) + (h < extra ? h : extra);
+}
+
 void attention_forward(attention_head *head, matrix *input, matrix *output)
 {
     const int C = (int)head->C;
     const int D = head->Wq.cols;
-    if (input->rows != C || input->cols != D ||
+    const int heads = head->num_heads;
+    if (heads <= 0 || heads > D ||
+        input->rows != C || input->cols != D ||
         output->rows != C || output->cols != D ||
-        head->scores.rows != C || head->scores.cols != C ||
-        head->attention.rows != C || head->attention.cols != C ||
+        head->scores.rows != heads * C || head->scores.cols != C ||
+        head->attention.rows != heads * C || head->attention.cols != C ||
         head->norm_scale.rows != 1 || head->norm_scale.cols != D ||
         head->norm_bias.rows != 1 || head->norm_bias.cols != D ||
         head->residual.rows != C || head->residual.cols != D)
@@ -67,40 +76,38 @@ void attention_forward(attention_head *head, matrix *input, matrix *output)
     matrix_mla(input, &head->Wk, &head->bk, &head->K);
     matrix_mla(input, &head->Wv, &head->bv, &head->V);
 
-    const float scale = 1.0f / sqrtf((float)D);
-
-    /* scores[t, i] = dot(Q[t], K[i]) / sqrt(D), with causal masking. */
-    for (int t = 0; t < C; t++)
+    /* Each head uses a slice of the projected Q, K, and V columns. */
+    for (int h = 0; h < heads; h++)
     {
-        for (int i = 0; i < C; i++)
+        const int start = head_start(D, heads, h);
+        const int end = head_start(D, heads, h + 1);
+        const float scale = 1.0f / sqrtf((float)(end - start));
+        for (int t = 0; t < C; t++)
         {
-            if (i > t)
+            size_t row = ((size_t)h * C + t) * C;
+            matrix scores = {1, C, head->scores.data + row};
+            matrix weights = {1, C, head->attention.data + row};
+            for (int i = 0; i <= t; i++)
             {
-                head->scores.data[t * head->scores.cols + i] = -INFINITY;
-                continue;
+                float dot = 0.0f;
+                for (int d = start; d < end; d++)
+                    dot += head->Q.data[t * D + d] * head->K.data[i * D + d];
+                scores.data[i] = dot * scale;
             }
-
-            float dot = 0.0f;
-            for (int d = 0; d < D; d++)
+            for (int i = t + 1; i < C; i++)
+                scores.data[i] = -INFINITY;
+            activations_softmax(&scores, &weights);
+            for (int d = start; d < end; d++)
             {
-                dot += head->Q.data[t * D + d] * head->K.data[i * D + d];
+                float sum = 0.0f;
+                for (int i = 0; i <= t; i++)
+                    sum += weights.data[i] * head->V.data[i * D + d];
+                head->context.data[t * D + d] = sum;
             }
-            head->scores.data[t * head->scores.cols + i] = dot * scale;
         }
     }
 
-    /* Softmax each query row independently, preserving the causal mask. */
-    for (int t = 0; t < C; t++)
-    {
-        matrix score_row = {1, head->scores.cols,
-                            head->scores.data + t * head->scores.cols};
-        matrix attention_row = {1, head->attention.cols,
-                                head->attention.data + t * head->attention.cols};
-        activations_softmax(&score_row, &attention_row);
-    }
-
-    /* context = attention * V; residual = input + context * Wo + bo. */
-    matrix_matmul(&head->attention, &head->V, &head->context);
+    /* The head outputs are already concatenated in context's columns. */
     matrix_mla(&head->context, &head->Wo, &head->bo, &head->residual);
 
     for (int t = 0; t < C; t++)
@@ -138,7 +145,9 @@ void attention_backward(attention_head *head, matrix *input,
 {
     const int C = (int)head->C;
     const int D = head->Wq.cols;
-    if (input->rows != C || input->cols != D ||
+    const int heads = head->num_heads;
+    if (heads <= 0 || heads > D ||
+        input->rows != C || input->cols != D ||
         dout->rows != C || dout->cols != D ||
         dinput->rows != C || dinput->cols != D)
     {
@@ -148,16 +157,14 @@ void attention_backward(attention_head *head, matrix *input,
     matrix_fill(dinput, 0.0f);
 
     const size_t n = (size_t)C * (size_t)D;
-    const size_t nn = (size_t)C * (size_t)C;
     float *dresidual = calloc(n, sizeof *dresidual);
     float *dprojected = calloc(n, sizeof *dprojected);
     float *dcontext = calloc(n, sizeof *dcontext);
-    float *dattention = calloc(nn, sizeof *dattention);
-    float *dscores = calloc(nn, sizeof *dscores);
+    float *dweights = malloc((size_t)C * sizeof *dweights);
     float *dQ = calloc(n, sizeof *dQ);
     float *dK = calloc(n, sizeof *dK);
     float *dV = calloc(n, sizeof *dV);
-    if (!dresidual || !dprojected || !dcontext || !dattention || !dscores ||
+    if (!dresidual || !dprojected || !dcontext || !dweights ||
         !dQ || !dK || !dV)
     {
         fprintf(stderr, "attention_backward: failed to allocate gradient scratch\n");
@@ -222,44 +229,35 @@ void attention_backward(attention_head *head, matrix *input,
         }
     }
 
-    /* context = attention * V */
-    for (int t = 0; t < C; t++)
+    /* Differentiate each head's weighted sum, softmax, and scaled dot product. */
+    for (int h = 0; h < heads; h++)
     {
-        for (int i = 0; i < C; i++)
+        const int start = head_start(D, heads, h);
+        const int end = head_start(D, heads, h + 1);
+        const float score_scale = 1.0f / sqrtf((float)(end - start));
+        for (int t = 0; t < C; t++)
         {
-            for (int d = 0; d < D; d++)
+            const float *weights = head->attention.data + ((size_t)h * C + t) * C;
+            float weighted_sum = 0.0f;
+            for (int i = 0; i <= t; i++)
             {
-                dattention[t * C + i] +=
-                    dcontext[t * D + d] * head->V.data[i * D + d];
-                dV[i * D + d] +=
-                    head->attention.data[t * C + i] * dcontext[t * D + d];
+                float grad = 0.0f;
+                for (int d = start; d < end; d++)
+                {
+                    grad += dcontext[t * D + d] * head->V.data[i * D + d];
+                    dV[i * D + d] += weights[i] * dcontext[t * D + d];
+                }
+                dweights[i] = grad;
+                weighted_sum += weights[i] * grad;
             }
-        }
-    }
-
-    /* Softmax Jacobian for each row; masked future entries stay zero. */
-    for (int t = 0; t < C; t++)
-    {
-        float weighted_sum = 0.0f;
-        for (int i = 0; i <= t; i++)
-            weighted_sum += head->attention.data[t * C + i] *
-                            dattention[t * C + i];
-        for (int i = 0; i <= t; i++)
-            dscores[t * C + i] = head->attention.data[t * C + i] *
-                (dattention[t * C + i] - weighted_sum);
-    }
-
-    /* scores = Q * K^T / sqrt(D) */
-    const float score_scale = 1.0f / sqrtf((float)D);
-    for (int t = 0; t < C; t++)
-    {
-        for (int i = 0; i <= t; i++)
-        {
-            float grad = dscores[t * C + i] * score_scale;
-            for (int d = 0; d < D; d++)
+            for (int i = 0; i <= t; i++)
             {
-                dQ[t * D + d] += grad * head->K.data[i * D + d];
-                dK[i * D + d] += grad * head->Q.data[t * D + d];
+                float grad = weights[i] * (dweights[i] - weighted_sum) * score_scale;
+                for (int d = start; d < end; d++)
+                {
+                    dQ[t * D + d] += grad * head->K.data[i * D + d];
+                    dK[i * D + d] += grad * head->Q.data[t * D + d];
+                }
             }
         }
     }
@@ -293,8 +291,7 @@ void attention_backward(attention_head *head, matrix *input,
     free(dresidual);
     free(dprojected);
     free(dcontext);
-    free(dattention);
-    free(dscores);
+    free(dweights);
     free(dQ);
     free(dK);
     free(dV);

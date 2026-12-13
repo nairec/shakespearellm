@@ -7,12 +7,18 @@
 #include "vocab.h"
 
 typedef enum { OPTIMIZER_SGD, OPTIMIZER_ADAM } optimizer_kind;
+enum { MODEL_LEGACY_WIDTH = 16, MODEL_SLM8_WIDTH = 64, MODEL_SLMX_WIDTH = 384,
+       MODEL_SLM9_HEADS = 6, MODEL_SLM9_BLOCKS = 6 };
 typedef enum {
     MODEL_ARCH_LEGACY_FLAT,
     MODEL_ARCH_POSITIONAL,
     MODEL_ARCH_POSITIONAL_EMBEDDINGS,
-    MODEL_ARCH_FEED_FORWARD
+    MODEL_ARCH_FEED_FORWARD,
+    MODEL_ARCH_MULTI_HEAD,
+    MODEL_ARCH_SLMX
 } model_architecture;
+
+typedef struct ExtraTransformerBlock ExtraTransformerBlock;
 
 typedef struct {
     int vocab_size;   /* V */
@@ -80,18 +86,27 @@ typedef struct {
     matrix position_logits; /* (C, V) */
     matrix position_probs; /* (C, V), softmax independently by row */
     matrix mPositionW, vPositionW, mPositionB, vPositionB;
-    matrix position_embeddings; /* (C, D), allocated for SLM7 and SLM8. */
+    matrix position_embeddings; /* (C, D), allocated for SLM7 and later. */
     matrix dPositionEmbeddings;
     matrix mPositionEmbeddings, vPositionEmbeddings;
     FeedForward feed_forward1, feed_forward2;
+    ExtraTransformerBlock *extra_blocks;
+    int extra_block_count;
 } Model;
 
 Model* model_create(int vocab_size, int context_size, int hidden_size);
+Model* model_create_with_width(int vocab_size, int context_size, int hidden_size,
+                               int embedding_width);
 void model_free(Model* model);
 /* Enable SLM7's learned position vectors on a newly created model. */
 void model_enable_position_embeddings(Model *model);
 /* Add the two SLM8 blocks to a model with learned position embeddings. */
 void model_enable_feed_forward(Model *model);
+/* Enable SLM9 at width 64 or SLMX at width 384. */
+void model_enable_multi_head(Model *model, int block_count);
+int model_block_count(const Model *model);
+/* Parameter views in the CUDA ABI order: projection, embeddings, then FF and attention. */
+size_t model_slmx_parameter_views(Model *model, matrix **views, size_t capacity);
 /* Copy one embedding row per token ID into a buffer of C * E.cols floats. */
 void model_embed_window(const Model *model, const int *ids, matrix *input);
 void model_forward(Model* model, matrix* input);
@@ -106,6 +121,15 @@ void model_compute_descent(Model* model, float lr, int n_windows);
 void model_step(Model* model, float lr, int target_id, int* input_ids);
 int model_train_steps(Model *model, const corpus *data, int steps, float learning_rate,
                       int log_every, int batch_size, double *mean_loss);
+
+typedef struct ModelTrainPool ModelTrainPool;
+/* Create before seeding the sampler: worker model initialization uses rand(). */
+ModelTrainPool *model_train_pool_create(Model *model, int batch_size, int workers);
+void model_train_pool_free(ModelTrainPool *pool);
+/* Reuse the pool across checkpoint intervals. NULL uses the serial trainer. */
+int model_train_steps_with_pool(Model *model, const corpus *data, int steps, float learning_rate,
+                               int log_every, int batch_size, double *mean_loss,
+                               ModelTrainPool *pool);
 typedef struct {
     double last_position_loss;
     double all_positions_loss; /* NaN for SLM5, which predicts only once per window. */
@@ -120,7 +144,7 @@ int model_eval_losses(Model *model, const corpus *data, size_t max_windows,
 int model_eval_loss(Model *model, const corpus *data, size_t max_windows,
                     double *mean_loss, size_t *windows_evaluated);
 int model_save(const Model *model, const corpus *data, const char *path);
-/* Loads SLM5 through SLM8.
+/* Loads SLM5 through SLM9 and SLMX.
  * On success, initializes an empty corpus with the checkpoint tokenizer. */
 void model_load(const char *path, Model **model, corpus *data);
 

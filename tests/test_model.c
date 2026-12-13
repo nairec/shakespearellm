@@ -1030,12 +1030,12 @@ static double slm8_loss_with_parameter(Model *model, matrix *input, corpus *data
     return ((double)losses[0] + losses[1]) / 2.0;
 }
 
-static void test_slm8(void)
+static void test_feed_forward_model(int width, int multi_head)
 {
     int tokens[] = {'a', 'b', 'c'};
     corpus data = {.token_ids = tokens, .token_count = 3};
     srand(173);
-    Model *model = model_create(BPE_BASE_VOCAB_SIZE, 2, 1);
+    Model *model = model_create_with_width(BPE_BASE_VOCAB_SIZE, 2, 1, width);
     model_enable_position_embeddings(model);
     matrix *input = matrix_create(2, model->E.cols);
     model_embed_window(model, tokens, input);
@@ -1045,6 +1045,12 @@ static void test_slm8(void)
 
     model_enable_feed_forward(model);
     FeedForward *blocks[] = {&model->feed_forward1, &model->feed_forward2};
+    check(model->E.cols == width && model->position_embeddings.cols == width &&
+          model->attention1.Wq.cols == width && model->attention2.Wq.cols == width &&
+          model->position_w.rows == width &&
+          blocks[0]->hidden->cols == FF_EXPANSION * width &&
+          blocks[1]->hidden->cols == FF_EXPANSION * width,
+          "SLM8 propagates the embedding width through both blocks and the projection");
     for (int b = 0; b < 2; b++)
     {
         matrix *w2 = blocks[b]->parameters[FF_W2].value;
@@ -1057,13 +1063,30 @@ static void test_slm8(void)
     for (int b = 0; b < 2; b++)
         matrix_rand_uniform(blocks[b]->parameters[FF_W2].value, -0.1f, 0.1f);
     model_forward_positions(model, input);
+    if (multi_head)
+    {
+        float single_head_logits[2 * BPE_BASE_VOCAB_SIZE];
+        memcpy(single_head_logits, model->position_logits.data, sizeof single_head_logits);
+        model_enable_multi_head(model, multi_head);
+        model_forward_positions(model, input);
+        int heads = multi_head == MODEL_SLM9_BLOCKS ? MODEL_SLM9_HEADS : 4;
+        check(model->attention1.num_heads == heads && model->attention2.num_heads == heads &&
+              model_block_count(model) == multi_head &&
+              memcmp(single_head_logits, model->position_logits.data, sizeof single_head_logits) != 0,
+              "the model enables the expected head and block counts");
+    }
     float first_row[BPE_BASE_VOCAB_SIZE];
     memcpy(first_row, model->position_logits.data, sizeof first_row);
     int changed[] = {'a', 'z'};
     model_embed_window(model, changed, input);
     model_forward_positions(model, input);
     check(memcmp(first_row, model->position_logits.data, sizeof first_row) == 0,
-          "SLM8 earlier logits are independent of future tokens");
+          "feed-forward model earlier logits are independent of future tokens");
+
+    /* Avoid ReLU kinks in the numerical derivative. The block test covers
+       both active and inactive neurons. */
+    for (int b = 0; b < 2; b++)
+        matrix_fill(blocks[b]->parameters[FF_B1].value, 4.0f);
 
     float *parameters[] = {
         blocks[0]->parameters[FF_B2].value->data,
@@ -1086,8 +1109,16 @@ static void test_slm8(void)
     int trained = model_train_steps(model, &data, 1, lr, 1, 2, NULL);
     int matches = trained;
     for (int i = 0; i < 4; i++)
-        matches &= fabs((before[i] - *parameters[i]) / lr - numeric[i]) < 0.003;
-    check(matches, "SLM8 batched backpropagation matches the mean loss gradient end to end");
+    {
+        double analytic = (before[i] - *parameters[i]) / lr;
+        if (!(fabs(analytic - numeric[i]) < 0.003))
+        {
+            fprintf(stderr, "width %d, multi-head %d, gradient %d: analytic %.6f, numeric %.6f\n",
+                    width, multi_head, i, analytic, numeric[i]);
+            matches = 0;
+        }
+    }
+    check(matches, "batched backpropagation matches the mean loss gradient end to end");
 
     model->optimizer = OPTIMIZER_ADAM;
     float ff1_before = *parameters[0];
@@ -1095,16 +1126,30 @@ static void test_slm8(void)
     trained = model_train_steps(model, &data, 1, lr, 1, 1, NULL);
     check(trained && model->adam_step == 1 &&
           *parameters[0] != ff1_before && *parameters[1] != ff2_before,
-          "SLM8 updates both feed-forward blocks with one shared Adam step");
+          "the model updates both feed-forward blocks with one shared Adam step");
 
-    const char *path = "test_slm8_checkpoint.bin";
+    const char *path = "test_feed_forward_checkpoint.bin";
     int saved = model_save(model, &data, path);
+    if (width == MODEL_SLMX_WIDTH)
+    {
+        FILE *file = saved ? fopen(path, "rb") : NULL;
+        char mark[4];
+        int read_mark = file != NULL && fread(mark, 1, sizeof mark, file) == sizeof mark;
+        if (file != NULL)
+            fclose(file);
+        check(model->architecture == MODEL_ARCH_SLMX && read_mark &&
+              memcmp(mark, "SLMX", sizeof mark) == 0, "384-wide training saves an SLMX checkpoint");
+    }
     Model *loaded = NULL;
     corpus checkpoint = {0};
     if (saved)
         model_load(path, &loaded, &checkpoint);
-    check(loaded != NULL && loaded->architecture == MODEL_ARCH_FEED_FORWARD,
-          "SLM8 saves and loads its own checkpoint format");
+    check(loaded != NULL && loaded->architecture == model->architecture &&
+          loaded->E.cols == width &&
+          model_block_count(loaded) == model_block_count(model) &&
+          loaded->attention1.num_heads == model->attention1.num_heads &&
+          loaded->attention2.num_heads == model->attention2.num_heads,
+          "the checkpoint preserves architecture, embedding width and head count");
     if (loaded != NULL)
     {
         model_embed_window(model, tokens, input);
@@ -1112,10 +1157,10 @@ static void test_slm8(void)
         model_embed_window(loaded, tokens, input);
         model_forward_positions(loaded, input);
         check(memcmp(model->position_logits.data, loaded->position_logits.data,
-                     sizeof slm7_logits) == 0, "SLM8 checkpoint preserves logits exactly");
+                     sizeof slm7_logits) == 0, "the checkpoint preserves logits exactly");
         const char *prompts[] = {"a", "abcdef"};
-        const char *checks[] = {"SLM8 generates from a left-padded prompt",
-                                "SLM8 generates from the tail of a long prompt"};
+        const char *checks[] = {"the model generates from a left-padded prompt",
+                                "the model generates from the tail of a long prompt"};
         for (int i = 0; i < 2; i++)
         {
             unsigned char expected[5], generated[5];
@@ -1140,6 +1185,84 @@ static void test_slm8(void)
     model_free(model);
     matrix_free(input);
 }
+
+#ifdef _OPENMP
+static float max_matrix_difference(const matrix *a, const matrix *b)
+{
+    float difference = 0.0f;
+    for (size_t i = 0; i < (size_t)a->rows * a->cols; i++)
+        difference = fmaxf(difference, fabsf(a->data[i] - b->data[i]));
+    return difference;
+}
+
+static void test_parallel_training(int multi_head)
+{
+    int tokens[] = {'t', 'o', ' ', 'b', 'e', ' ', 'o', 'r', ' ', 'n', 'o', 't'};
+    corpus data = {.token_ids = tokens, .token_count = sizeof tokens / sizeof tokens[0]};
+    Model *models[2];
+    for (int i = 0; i < 2; i++)
+    {
+        srand(911);
+        models[i] = model_create_with_width(BPE_BASE_VOCAB_SIZE, 4, 1, MODEL_SLM8_WIDTH);
+        model_enable_position_embeddings(models[i]);
+        model_enable_feed_forward(models[i]);
+        if (multi_head)
+            model_enable_multi_head(models[i], MODEL_SLM9_BLOCKS);
+        models[i]->optimizer = OPTIMIZER_ADAM;
+    }
+
+    /* Seven windows exercise an uneven split among the four workers. */
+    ModelTrainPool *pool = model_train_pool_create(models[1], 7, 4);
+    check(pool != NULL, "parallel training allocates its worker models");
+    if (pool != NULL)
+    {
+        double serial_loss = 0.0, parallel_loss = 0.0;
+        srand(83);
+        int serial_ok = model_train_steps(models[0], &data, 3, 0.001f, 3, 7, &serial_loss);
+        srand(83);
+        int parallel_ok = model_train_steps_with_pool(models[1], &data, 3, 0.001f, 3, 7,
+                                                      &parallel_loss, pool);
+        check(serial_ok && parallel_ok && fabs(serial_loss - parallel_loss) < 1e-5,
+              "serial and parallel training agree on the same sampled windows");
+        check(models[0]->adam_step == 3 && models[1]->adam_step == 3,
+              "parallel training advances Adam once per batch");
+        const Model *a = models[0], *b = models[1];
+        check(max_matrix_difference(&a->E, &b->E) < 1e-5f &&
+              max_matrix_difference(&a->position_embeddings, &b->position_embeddings) < 1e-5f &&
+              max_matrix_difference(&a->position_w, &b->position_w) < 1e-5f &&
+              max_matrix_difference(&a->attention1.Wq, &b->attention1.Wq) < 1e-5f &&
+              max_matrix_difference(&a->attention2.Wv, &b->attention2.Wv) < 1e-5f &&
+              max_matrix_difference(a->feed_forward1.parameters[FF_W1].value,
+                                    b->feed_forward1.parameters[FF_W1].value) < 1e-5f &&
+              max_matrix_difference(a->feed_forward2.parameters[FF_W2].value,
+                                    b->feed_forward2.parameters[FF_W2].value) < 1e-5f,
+              "serial and parallel training update the same model parameters");
+        matrix *input = matrix_create(a->context, a->E.cols);
+        for (int i = 0; i < 2; i++)
+        {
+            model_embed_window(models[i], tokens, input);
+            model_forward_positions(models[i], input);
+        }
+        check(max_matrix_difference(&a->position_logits, &b->position_logits) < 1e-4f,
+              "serial and parallel training preserve matching logits across all blocks");
+        matrix_free(input);
+
+        matrix *ff_bias = b->feed_forward2.parameters[FF_B2].value;
+        float saved = ff_bias->data[0];
+        ff_bias->data[0] = NAN;
+        int accepted = model_train_steps_with_pool(models[1], &data, 1, 0.001f, 1, 7,
+                                                   NULL, pool);
+        ff_bias->data[0] = saved;
+        check(!accepted && models[1]->adam_step == 3,
+              "parallel training discards an entire batch when a worker fails");
+        check(model_train_steps_with_pool(models[1], &data, 1, 0.001f, 1, 7, NULL, pool) &&
+              models[1]->adam_step == 4, "parallel buffers can be reused after a failed batch");
+    }
+    model_train_pool_free(pool);
+    model_free(models[0]);
+    model_free(models[1]);
+}
+#endif
 
 static void test_hello_overfit(void)
 {
@@ -1391,7 +1514,16 @@ static void test_hello_overfit(void)
 int main(void)
 {
     test_feed_forward();
-    test_slm8();
+    test_feed_forward_model(MODEL_LEGACY_WIDTH, 0);
+    test_feed_forward_model(MODEL_SLM8_WIDTH, 0);
+    test_feed_forward_model(MODEL_SLM8_WIDTH, 2);
+    test_feed_forward_model(MODEL_SLM8_WIDTH, 3);
+    test_feed_forward_model(MODEL_SLM8_WIDTH, MODEL_SLM9_BLOCKS);
+    test_feed_forward_model(MODEL_SLMX_WIDTH, MODEL_SLM9_BLOCKS);
+#ifdef _OPENMP
+    test_parallel_training(0);
+    test_parallel_training(1);
+#endif
     test_create_and_forward();
     test_position_forward_is_causal();
     test_position_embeddings_are_added_by_window_index();
