@@ -169,19 +169,10 @@ int generate_with_predictor(Model *model, const corpus *data, const char *prompt
         {
             /* Rebuild embeddings so shifted tokens use their new window positions. */
             model_embed_window(model, ids, input_vects);
-            if (model->architecture != MODEL_ARCH_LEGACY_FLAT)
-            {
-                model_forward_positions(model, input_vects);
-                size_t last_row = (context - 1) * (size_t)model->vocab_size;
-                next_token_probs = model->position_probs.data + last_row;
-                next_token_logits = model->position_logits.data + last_row;
-            }
-            else
-            {
-                model_forward(model, input_vects);
-                next_token_probs = model->probs.data;
-                next_token_logits = model->z2.data;
-            }
+            model_forward_positions(model, input_vects);
+            size_t last_row = (context - 1) * (size_t)model->vocab_size;
+            next_token_probs = model->position_probs.data + last_row;
+            next_token_logits = model->position_logits.data + last_row;
         }
 
         int best = select_token(next_token_logits, next_token_probs, model->vocab_size,

@@ -32,7 +32,6 @@ typedef struct {
     matrix K;
     matrix V;
     matrix context; /* attention * V, (C, D) */
-    matrix residual; /* input + projected, (C, D) */
 
 } attention_head;
 

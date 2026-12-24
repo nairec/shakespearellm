@@ -2,16 +2,17 @@
 #define SLMX_CUDA_H
 
 #include <stddef.h>
+#include "../src/slmx_config.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-enum { SLMX_CUDA_ABI = 3, SLMX_CUDA_BLOCKS = 6, SLMX_CUDA_HEADS = 6,
-       SLMX_CUDA_WIDTH = 384, SLMX_CUDA_FF_PARAMETERS = 4,
+enum { SLMX_CUDA_ABI = 7,
+       SLMX_CUDA_FF_PARAMETERS = 4,
        SLMX_CUDA_ATTENTION_PARAMETERS = 10,
-       SLMX_CUDA_PARAMETERS = 4 + SLMX_CUDA_BLOCKS *
-                                  (SLMX_CUDA_FF_PARAMETERS + SLMX_CUDA_ATTENTION_PARAMETERS) };
+       SLMX_CUDA_MAX_PARAMETERS = 2 + SLMX_BLOCKS *
+           (SLMX_CUDA_FF_PARAMETERS + SLMX_CUDA_ATTENTION_PARAMETERS + 2) + 3 };
 
 typedef struct {
     float *values;

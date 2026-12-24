@@ -58,7 +58,6 @@ static void init_head(attention_head *head, int heads)
     own(&head->K, CONTEXT, D);
     own(&head->V, CONTEXT, D);
     own(&head->context, CONTEXT, D);
-    own(&head->residual, CONTEXT, D);
     own(&head->output, CONTEXT, D);
 
     matrix_fill(&head->norm_scale, 1.0f);
@@ -83,7 +82,6 @@ static void free_head(attention_head *head)
         &head->dbq, &head->dbk, &head->dbv, &head->dbo,
         &head->dnorm_scale, &head->dnorm_bias,
         &head->Q, &head->K, &head->V, &head->context,
-        &head->residual, &head->output
     };
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++)
         free(all[i]->data);

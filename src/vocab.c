@@ -38,12 +38,12 @@ char* load_file(const char* path, size_t* len) {
     return buffer;
 }
 
-void corpus_load(char *path, corpus *corpus)
+void corpus_load(const char *path, corpus *corpus)
 {
     size_t len = 0;
     char* text = load_file(path, &len);
     if (!text) {
-        fprintf(stderr, "corpus_load: Failure loading text file into corpus\n");
+        fprintf(stderr, "corpus_load: could not read %s\n", path);
         exit(EXIT_FAILURE);
     }
 

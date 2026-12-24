@@ -55,6 +55,26 @@ static int head_start(int D, int heads, int h)
     return h * (D / heads) + (h < extra ? h : extra);
 }
 
+static void rotate_queries_and_keys(float *q, float *k, int rows, int width, int heads, int inverse)
+{
+    int head_width = width / heads;
+    for (int t = 0; t < rows; t++)
+        for (int d = 0; d < head_width; d += 2)
+        {
+            float angle = (inverse ? -t : t) * powf(10000.0f, -(float)d / head_width);
+            float c = cosf(angle), s = sinf(angle);
+            for (int h = 0; h < heads; h++)
+            {
+                size_t i = (size_t)t * width + h * head_width + d;
+                float q0 = q[i], k0 = k[i];
+                q[i] = c * q0 - s * q[i + 1];
+                q[i + 1] = s * q0 + c * q[i + 1];
+                k[i] = c * k0 - s * k[i + 1];
+                k[i + 1] = s * k0 + c * k[i + 1];
+            }
+        }
+}
+
 void attention_forward(attention_head *head, matrix *input, matrix *output)
 {
     const int C = (int)head->C;
@@ -66,8 +86,7 @@ void attention_forward(attention_head *head, matrix *input, matrix *output)
         head->scores.rows != heads * C || head->scores.cols != C ||
         head->attention.rows != heads * C || head->attention.cols != C ||
         head->norm_scale.rows != 1 || head->norm_scale.cols != D ||
-        head->norm_bias.rows != 1 || head->norm_bias.cols != D ||
-        head->residual.rows != C || head->residual.cols != D)
+        head->norm_bias.rows != 1 || head->norm_bias.cols != D)
     {
         fprintf(stderr, "attention_forward: incompatible input, output, or normalization shapes\n");
         exit(EXIT_FAILURE);
@@ -75,6 +94,7 @@ void attention_forward(attention_head *head, matrix *input, matrix *output)
     matrix_mla(input, &head->Wq, &head->bq, &head->Q);
     matrix_mla(input, &head->Wk, &head->bk, &head->K);
     matrix_mla(input, &head->Wv, &head->bv, &head->V);
+    rotate_queries_and_keys(head->Q.data, head->K.data, C, D, heads, 0);
 
     /* Each head uses a slice of the projected Q, K, and V columns. */
     for (int h = 0; h < heads; h++)
@@ -107,37 +127,7 @@ void attention_forward(attention_head *head, matrix *input, matrix *output)
         }
     }
 
-    /* The head outputs are already concatenated in context's columns. */
-    matrix_mla(&head->context, &head->Wo, &head->bo, &head->residual);
-
-    for (int t = 0; t < C; t++)
-    {
-        float mean = 0.0f;
-        for (int d = 0; d < D; d++)
-        {
-            int index = t * D + d;
-            head->residual.data[index] += input->data[index];
-            mean += head->residual.data[index];
-        }
-        mean /= (float)D;
-
-        float variance = 0.0f;
-        for (int d = 0; d < D; d++)
-        {
-            float centered = head->residual.data[t * D + d] - mean;
-            variance += centered * centered;
-        }
-        variance /= (float)D;
-        float inv_std = 1.0f / sqrtf(variance + 1e-5f);
-
-        for (int d = 0; d < D; d++)
-        {
-            int index = t * D + d;
-            float normalized = (head->residual.data[index] - mean) * inv_std;
-            output->data[index] = normalized * head->norm_scale.data[d]
-                                + head->norm_bias.data[d];
-        }
-    }
+    matrix_mla(&head->context, &head->Wo, &head->bo, output);
 }
 
 void attention_backward(attention_head *head, matrix *input,
@@ -157,60 +147,17 @@ void attention_backward(attention_head *head, matrix *input,
     matrix_fill(dinput, 0.0f);
 
     const size_t n = (size_t)C * (size_t)D;
-    float *dresidual = calloc(n, sizeof *dresidual);
-    float *dprojected = calloc(n, sizeof *dprojected);
+    const float *dprojected = dout->data;
     float *dcontext = calloc(n, sizeof *dcontext);
     float *dweights = malloc((size_t)C * sizeof *dweights);
     float *dQ = calloc(n, sizeof *dQ);
     float *dK = calloc(n, sizeof *dK);
     float *dV = calloc(n, sizeof *dV);
-    if (!dresidual || !dprojected || !dcontext || !dweights ||
+    if (!dcontext || !dweights ||
         !dQ || !dK || !dV)
     {
         fprintf(stderr, "attention_backward: failed to allocate gradient scratch\n");
         exit(EXIT_FAILURE);
-    }
-
-    /* Layer norm backward, row by row. Reconstruct normalized residual xhat. */
-    for (int t = 0; t < C; t++)
-    {
-        float mean = 0.0f;
-        for (int d = 0; d < D; d++)
-            mean += head->residual.data[t * D + d];
-        mean /= (float)D;
-
-        float variance = 0.0f;
-        for (int d = 0; d < D; d++)
-        {
-            float centered = head->residual.data[t * D + d] - mean;
-            variance += centered * centered;
-        }
-        variance /= (float)D;
-        float inv_std = 1.0f / sqrtf(variance + 1e-5f);
-        float sum_dxhat = 0.0f;
-        float sum_dxhat_xhat = 0.0f;
-
-        for (int d = 0; d < D; d++)
-        {
-            int index = t * D + d;
-            float xhat = (head->residual.data[index] - mean) * inv_std;
-            float dxhat = dout->data[index] * head->norm_scale.data[d];
-            head->dnorm_scale.data[d] += dout->data[index] * xhat;
-            head->dnorm_bias.data[d] += dout->data[index];
-            sum_dxhat += dxhat;
-            sum_dxhat_xhat += dxhat * xhat;
-            dprojected[index] = 0.0f; /* assigned after this row's sums */
-        }
-
-        for (int d = 0; d < D; d++)
-        {
-            int index = t * D + d;
-            float xhat = (head->residual.data[index] - mean) * inv_std;
-            float dxhat = dout->data[index] * head->norm_scale.data[d];
-            dresidual[index] = (inv_std / (float)D) *
-                ((float)D * dxhat - sum_dxhat - xhat * sum_dxhat_xhat);
-            dprojected[index] = dresidual[index];
-        }
     }
 
     /* projected = context * Wo + bo */
@@ -262,6 +209,8 @@ void attention_backward(attention_head *head, matrix *input,
         }
     }
 
+    rotate_queries_and_keys(dQ, dK, C, D, heads, 1);
+
     /* Backpropagate Q, K, V projections and add their input gradients
        to the residual path's gradient. */
     for (int t = 0; t < C; t++)
@@ -284,12 +233,6 @@ void attention_backward(attention_head *head, matrix *input,
         }
     }
 
-    /* Add the skip connection's gradient and accumulate it into dinput. */
-    for (size_t i = 0; i < n; i++)
-        dinput->data[i] += dresidual[i];
-
-    free(dresidual);
-    free(dprojected);
     free(dcontext);
     free(dweights);
     free(dQ);

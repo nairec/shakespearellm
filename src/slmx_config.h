@@ -1,0 +1,9 @@
+#ifndef SLMX_CONFIG_H
+#define SLMX_CONFIG_H
+
+enum { SLMX_WIDTH = 336, SLMX_BLOCKS = 8, SLMX_HEADS = 6,
+       SLMX_CHECKPOINT_FEATURES = 31 };
+
+#define SLMX_AUXILIARY_LOSS_WEIGHT 0.3f
+
+#endif

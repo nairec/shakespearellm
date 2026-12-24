@@ -11,10 +11,7 @@
 static Model *new_slmx(int vocabulary, int context)
 {
     srand(1);
-    Model *model = model_create_with_width(vocabulary, context, 1, MODEL_SLMX_WIDTH);
-    model_enable_position_embeddings(model);
-    model_enable_feed_forward(model);
-    model_enable_multi_head(model, MODEL_SLM9_BLOCKS);
+    Model *model = model_create(vocabulary, context);
     model->optimizer = OPTIMIZER_ADAM;
     return model;
 }
@@ -36,7 +33,7 @@ static int parity(float dropout)
     Model *mirror = new_slmx(VOCAB, CONTEXT);
     cpu->dropout = mirror->dropout = dropout;
     GpuTrainer *gpu = gpu_trainer_create(mirror, BATCH);
-    matrix *embedded = matrix_create(CONTEXT, MODEL_SLMX_WIDTH);
+    matrix *embedded = matrix_create(CONTEXT, SLMX_WIDTH);
     int input[ROWS], targets[ROWS];
     float logits[ROWS * VOCAB];
     double initial_gap = 0.0, update_gap = 0.0, average_update_gap = 0.0;
@@ -78,12 +75,13 @@ static int parity(float dropout)
     }
     if (!gpu_download_weights(gpu))
         goto cleanup;
-    matrix *a[SLMX_CUDA_PARAMETERS], *b[SLMX_CUDA_PARAMETERS];
-    if (model_slmx_parameter_views(cpu, a, SLMX_CUDA_PARAMETERS) != SLMX_CUDA_PARAMETERS ||
-        model_slmx_parameter_views(mirror, b, SLMX_CUDA_PARAMETERS) != SLMX_CUDA_PARAMETERS)
+    matrix *a[SLMX_CUDA_MAX_PARAMETERS], *b[SLMX_CUDA_MAX_PARAMETERS];
+    size_t parameters = SLMX_CUDA_MAX_PARAMETERS;
+    if (model_slmx_parameter_views(cpu, a, SLMX_CUDA_MAX_PARAMETERS) != parameters ||
+        model_slmx_parameter_views(mirror, b, SLMX_CUDA_MAX_PARAMETERS) != parameters)
         goto cleanup;
     size_t count = 0;
-    for (int p = 0; p < SLMX_CUDA_PARAMETERS; p++)
+    for (size_t p = 0; p < parameters; p++)
         for (size_t i = 0; i < (size_t)a[p]->rows * a[p]->cols; i++)
         {
             double gap = fabs((double)a[p]->data[i] - b[p]->data[i]);
@@ -104,9 +102,32 @@ static int parity(float dropout)
                     fabs(x.all_positions_loss - y.all_positions_loss));
     double download_gap = fmax(fabs(z.last_position_loss - y.last_position_loss),
                                fabs(z.all_positions_loss - y.all_positions_loss));
-    printf("CUDA parity (dropout %.2f): max initial logit gap %.7g; max batch loss gap %.7g; "
+    char path[80];
+    snprintf(path, sizeof path, "test_cuda_prenorm_%lu.bin", (unsigned long)GetCurrentProcessId());
+    Model *reloaded = NULL;
+    corpus checkpoint = {0};
+    if (!model_save(mirror, &data, path))
+        goto cleanup;
+    model_load(path, &reloaded, &checkpoint);
+    remove(path);
+    matrix *loaded[SLMX_CUDA_MAX_PARAMETERS];
+    int round_trip = reloaded != NULL && reloaded->pre_norm != NULL &&
+        model_slmx_parameter_views(reloaded, loaded, SLMX_CUDA_MAX_PARAMETERS) == parameters;
+    for (size_t p = 0; round_trip && p < parameters; p++)
+    {
+        round_trip = memcmp(loaded[p]->data, b[p]->data,
+                            (size_t)b[p]->rows * b[p]->cols * sizeof *b[p]->data) == 0;
+    }
+    model_free(reloaded);
+    if (!round_trip)
+    {
+        fprintf(stderr, "Pre-LayerNorm checkpoint round trip changed the model.\n");
+        goto cleanup;
+    }
+    printf("CUDA parity (%d dimensions, dropout %.2f): max initial logit gap %.7g; max batch loss gap %.7g; "
            "max weight gap %.7g (mean %.7g); validation gap %.7g; exported validation gap %.7g\n",
-           dropout, initial_gap, train_gap, update_gap, average_update_gap, eval_gap, download_gap);
+           SLMX_WIDTH, dropout, initial_gap, train_gap,
+           update_gap, average_update_gap, eval_gap, download_gap);
     success = cpu->adam_step == 3 && x.windows == y.windows && y.windows == z.windows &&
               initial_gap < 0.001 && train_gap < 0.01 && update_gap < 0.0006 &&
               average_update_gap < 1e-5 && eval_gap < 0.01 && download_gap < 0.001;
@@ -229,7 +250,7 @@ static int inference_parity(void)
     model->dropout = 0.1f;
     GpuTrainer *gpu = gpu_inference_create(model);
     corpus data = {0};
-    matrix *input = matrix_create(CONTEXT, MODEL_SLMX_WIDTH);
+    matrix *input = matrix_create(CONTEXT, SLMX_WIDTH);
     float logits[VOCAB];
     int ids[] = {'T','o',' ','b','e',',',' '};
     int ok = gpu != NULL && gpu_predict_last(gpu, ids, logits);
@@ -259,8 +280,8 @@ static int inference_parity(void)
                                       cuda_text, sizeof cuda_text, &b) &&
              a == sizeof cpu_text && a == b && memcmp(cpu_text, cuda_text, a) == 0;
     }
-    printf("CUDA inference: max last-row logit gap %.7g; sliding generation %s\n",
-           gap, ok ? "matches" : "failed");
+    printf("CUDA inference (%d dimensions, %s): max last-row logit gap %.7g; sliding generation %s\n",
+           SLMX_WIDTH, "Pre-LayerNorm", gap, ok ? "matches" : "failed");
     matrix_free(input);
     gpu_trainer_free(gpu);
     model_free(model);
@@ -311,6 +332,7 @@ int main(int argc, char **argv)
         return inference_benchmark(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
     if (argc > 2 || (argc == 2 && strcmp(argv[1], "--benchmark") != 0))
         return EXIT_FAILURE;
-    int ok = argc == 2 ? benchmark() : (parity(0.0f) && parity(0.1f) && inference_parity());
+    int ok = argc == 2 ? benchmark() :
+        (parity(0.0f) && parity(0.1f) && inference_parity());
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

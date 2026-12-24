@@ -22,15 +22,16 @@ MAIN = shakespeare$(EXE)
 TOY_TEST = $(TEST_SRC)/toy_test$(EXE)
 CUDA_TEST = test_cuda$(EXE)
 MODEL_SOURCES = $(CPU)/model.c $(CPU)/feed_forward.c $(CPU)/attention.c $(CPU)/activations.c $(CPU)/matrices.c $(SRC)/vocab.c
-MODEL_HEADERS = $(SRC)/model.h $(SRC)/dropout.h $(CPU)/feed_forward.h $(CPU)/attention.h $(CPU)/activations.h $(CPU)/matrices.h $(SRC)/vocab.h
+MODEL_HEADERS = $(SRC)/model.h $(SRC)/slmx_config.h $(SRC)/dropout.h $(CPU)/feed_forward.h $(CPU)/attention.h $(CPU)/activations.h $(CPU)/matrices.h $(SRC)/vocab.h
 GPU_HOST = $(SRC)/gpu_trainer.c
 GPU_HEADERS = $(SRC)/gpu_trainer.h $(GPU)/slmx_cuda.h
 
 .PHONY: test run toy clean cuda cuda-test
 
+
 cuda: $(MAIN) slmx_cuda.dll
 
-slmx_cuda.dll: $(GPU)/slmx_cuda.cu $(GPU)/slmx_cuda.h $(GPU)/build.ps1 $(SRC)/dropout.h
+slmx_cuda.dll: $(GPU)/slmx_cuda.cu $(GPU)/slmx_cuda.h $(GPU)/build.ps1 $(SRC)/dropout.h $(SRC)/slmx_config.h
 	powershell -NoProfile -ExecutionPolicy Bypass -File $(GPU)/build.ps1
 
 cuda-test: $(CUDA_TEST) slmx_cuda.dll
@@ -61,7 +62,8 @@ clean:
 $(TOY_TEST): $(TEST_SRC)/toy_test.c $(MODEL_SOURCES) $(MODEL_HEADERS) $(SRC)/generate.c $(SRC)/generate.h
 	$(CC) $(CFLAGS) $(OPENMP) -o $(TOY_TEST) $(TEST_SRC)/toy_test.c $(CPU)/model.c $(CPU)/feed_forward.c $(CPU)/attention.c $(CPU)/activations.c $(SRC)/vocab.c $(CPU)/matrices.c $(SRC)/generate.c -lm
 
-$(MAIN): $(SRC)/main.c $(MODEL_SOURCES) $(MODEL_HEADERS) $(SRC)/generate.c $(SRC)/generate.h $(GPU_HOST) $(GPU_HEADERS)
+
+$(MAIN): Makefile $(SRC)/main.c $(MODEL_SOURCES) $(MODEL_HEADERS) $(SRC)/generate.c $(SRC)/generate.h $(GPU_HOST) $(GPU_HEADERS)
 	$(CC) $(CFLAGS) $(OPENMP) -o $@ $(SRC)/main.c $(MODEL_SOURCES) $(SRC)/generate.c $(GPU_HOST) -lm
 
 $(MATRIX): $(TEST_SRC)/test_matrix.c $(CPU)/matrices.c $(CPU)/matrices.h

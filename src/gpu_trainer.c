@@ -16,7 +16,7 @@ struct GpuTrainer {
     const SlmxCudaApi *api;
     void *state;
     SlmxCudaConfig config;
-    SlmxCudaParameter parameters[SLMX_CUDA_PARAMETERS];
+    SlmxCudaParameter parameters[SLMX_CUDA_MAX_PARAMETERS];
     int *inputs;
     int *targets;
 };
@@ -45,7 +45,7 @@ static GpuTrainer *gpu_create(Model *model, int batch_size, int inference_only)
     fprintf(stderr, "The CUDA DLL is currently supported on Windows.\n");
     return NULL;
 #else
-    if (model == NULL || model->architecture != MODEL_ARCH_SLMX || batch_size < 1 ||
+    if (model == NULL || batch_size < 1 ||
         (size_t)batch_size > SIZE_MAX / sizeof(int) / (size_t)model->context)
     {
         fprintf(stderr, "CUDA requires an SLMX checkpoint or model and a valid batch size.\n");
@@ -86,13 +86,14 @@ static GpuTrainer *gpu_create(Model *model, int batch_size, int inference_only)
         goto failed;
     }
 
-    matrix *views[SLMX_CUDA_PARAMETERS];
-    if (model_slmx_parameter_views(model, views, SLMX_CUDA_PARAMETERS) != SLMX_CUDA_PARAMETERS)
+    matrix *views[SLMX_CUDA_MAX_PARAMETERS];
+    size_t count = model_slmx_parameter_views(model, views, SLMX_CUDA_MAX_PARAMETERS);
+    if (count == 0)
     {
         fprintf(stderr, "SLMX CUDA parameter layout mismatch.\n");
         goto failed;
     }
-    for (int i = 0; i < SLMX_CUDA_PARAMETERS; i++)
+    for (size_t i = 0; i < count; i++)
         trainer->parameters[i] = (SlmxCudaParameter){views[i]->data, (size_t)views[i]->rows * views[i]->cols};
     trainer->config = (SlmxCudaConfig){model->context, model->vocab_size, batch_size,
                                       inference_only ? 0.0f : model->dropout, inference_only};

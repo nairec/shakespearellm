@@ -73,7 +73,7 @@ int main(int argc, char **argv)
     }
 
     srand(1);
-    model = model_create(BPE_BASE_VOCAB_SIZE + toy.bpe.merge_count, context, 32);
+    model = model_create(BPE_BASE_VOCAB_SIZE + toy.bpe.merge_count, context);
     model->optimizer = optimizer;
 
     const int steps = optimizer == OPTIMIZER_ADAM ? 10000 : 4000;
